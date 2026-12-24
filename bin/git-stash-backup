@@ -1,0 +1,266 @@
+#!/usr/bin/env zsh
+# git-stash-backup — back up every git stash as its own named patch,
+# and restore stashes from a backup directory made by this script.
+#
+# On PATH, git also runs it as a subcommand: git stash-backup backup -u
+#
+# Usage:
+#   git-stash-backup backup  [-u] [-z] [-o DIR]
+#       -u      also include untracked files saved in the stash (needs git 2.32+)
+#       -z      compress the backup to <hostname>-<repo>-<dirname>.tar.xz (next to DIR)
+#               and remove the uncompressed directory
+#       -o DIR  output directory (default: ./stash-backup-YYYYmmdd-HHMMSS)
+#
+#   git-stash-backup restore [-n] [-m MAPFILE] DIR|ARCHIVE
+#       -n       dry run: show what would be restored, change nothing
+#       -m FILE  git-filter-repo commit-map (old-sha new-sha per line); stash
+#                bases recorded before a history rewrite are translated
+#                through it so patches apply on the rewritten base commit
+#       DIR      a directory created by the backup command
+#       ARCHIVE  a .tar.xz archive created by backup -z
+#
+# Backup files are named   NNN-YYYYMMDD-<slug-of-stash-message>.patch
+# e.g.                     001-20261021-on-main-fix-login-redirect-bug.patch
+# Each patch starts with a comment header (stash ref, message, commit, base,
+# date) that restore reads and git ignores.
+#
+# Restore recreates each patch as a real stash entry (git stash list shows it
+# with its original message and date), oldest first, so the stash order matches
+# the backup. It never touches your working tree or index; the restored stashes
+# are pushed on top of any stashes you already have.
+
+emulate -L zsh
+setopt err_exit no_unset pipe_fail extended_glob
+zmodload zsh/datetime
+
+prog=${0:t}
+
+usage() {
+  print -u2 "Usage: $prog backup  [-u] [-z] [-o DIR]"
+  print -u2 "       $prog restore [-n] [-m MAPFILE] DIR|ARCHIVE"
+  exit 2
+}
+
+die() { print -u2 "Error: $*"; exit 1 }
+
+require_repo() {
+  git rev-parse --git-dir >/dev/null 2>&1 || die "not inside a git repository."
+}
+
+# ---------------------------------------------------------------- backup ----
+
+cmd_backup() {
+  local include_untracked=0 compress=0 outdir="" opt OPTIND=1
+  while getopts ":uzo:" opt; do
+    case $opt in
+      u) include_untracked=1 ;;
+      z) compress=1 ;;
+      o) outdir=$OPTARG ;;
+      *) usage ;;
+    esac
+  done
+  shift $(( OPTIND - 1 ))
+  (( $# == 0 )) || usage
+
+  require_repo
+
+  local stash_list
+  stash_list=$(git stash list --format='%gd%x09%H%x09%ct%x09%gs')
+  if [[ -z $stash_list ]]; then
+    print "No stashes to back up."
+    return 0
+  fi
+
+  : ${outdir:=stash-backup-$(strftime %Y%m%d-%H%M%S $EPOCHSECONDS)}
+  mkdir -p -- $outdir
+
+  # --no-ext-diff/--no-color: keep the patch in plain format git apply can
+  # read, even if diff.external or color.ui=always is configured.
+  local -a show_opts=(--patch --binary --no-ext-diff --no-color)
+  (( include_untracked )) && show_opts+=(--include-untracked)
+
+  local line ref sha ts subject idx num slug day file count=0
+  for line in ${(f)stash_list}; do
+    IFS=$'\t' read -r ref sha ts subject <<< "$line"
+
+    # stash@{3} -> 003, so files sort in stash order
+    idx=${${ref#stash@\{}%\}}
+    num=${(l:3::0:)idx}
+
+    # Turn the stash message into a filesystem-safe slug
+    slug=${(L)subject}
+    slug=${slug//[^a-z0-9]##/-}
+    slug=${${slug##-##}%%-##}
+    slug=${slug[1,60]}
+    slug=${slug%%-##}
+    [[ -n $slug ]] || slug=stash
+
+    day=$(strftime %Y%m%d $ts)
+    file=$outdir/$num-$day-$slug.patch
+
+    {
+      print -r -- "# Stash:   $ref"
+      print -r -- "# Message: $subject"
+      print -r -- "# Commit:  $sha"
+      print -r -- "# Base:    $(git rev-parse "$sha^1")"
+      print -r -- "# Created: $(strftime '%Y-%m-%d %H:%M:%S %z' $ts)"
+      print
+      git stash show "${show_opts[@]}" "$ref"
+    } > $file
+
+    print -r -- "  $ref -> $file"
+    (( ++count ))
+  done
+
+  print "Backed up $count stash(es) to $outdir/"
+
+  if (( compress )); then
+    local dirpath=${outdir:A}
+    local host=${${HOST:-$(hostname)}%%.*}
+    local repo=${$(git rev-parse --show-toplevel):t}
+    local archive=${dirpath:h}/$host-$repo-${dirpath:t}.tar.xz
+    [[ -e $archive ]] && die "$archive already exists; not overwriting."
+    tar -cJf $archive -C ${dirpath:h} ${dirpath:t} || die "failed to create $archive"
+    rm -rf -- $dirpath
+    print "Compressed to $archive"
+  fi
+}
+
+# --------------------------------------------------------------- restore ----
+
+cmd_restore() {
+  local dry_run=0 mapfile="" opt OPTIND=1
+  while getopts ":nm:" opt; do
+    case $opt in
+      n) dry_run=1 ;;
+      m) mapfile=$OPTARG ;;
+      *) usage ;;
+    esac
+  done
+  shift $(( OPTIND - 1 ))
+  (( $# == 1 )) || usage
+  local dir=${1%/}
+
+  require_repo
+
+  # Optional git-filter-repo commit-map: translate pre-rewrite base hashes
+  local -A commit_map
+  if [[ -n $mapfile ]]; then
+    [[ -r $mapfile ]] || die "cannot read commit map '$mapfile'."
+    local old new
+    while read -r old new; do
+      [[ -z $old || $old == old ]] && continue
+      commit_map[$old]=$new
+    done < $mapfile
+  fi
+
+  local tmpdir
+  tmpdir=$(mktemp -d)
+  trap "rm -rf -- ${(q)tmpdir}" EXIT INT TERM
+
+  # A .tar.xz from backup -z: unpack it into the temp dir and use the
+  # backup directory inside it.
+  if [[ -f $dir && $dir == *.tar.xz ]]; then
+    mkdir -- $tmpdir/extract
+    tar -xJf $dir -C $tmpdir/extract || die "failed to extract '$dir'."
+    local -a inner=( $tmpdir/extract/*(N/) )
+    (( $#inner == 1 )) || die "'$dir' does not contain a single backup directory."
+    print "Extracted ${dir:t}"
+    dir=${inner[1]}
+  fi
+  [[ -d $dir ]] || die "'$dir' is not a directory or .tar.xz archive."
+
+  # Highest index (oldest stash) first, so after pushing them all the
+  # newest backup ends up at stash@{0} — same order as when backed up.
+  local -a patches=( $dir/[0-9][0-9][0-9]-*.patch(N.On) )
+  (( $#patches )) || die "no stash patches found in '$dir'."
+
+  local head
+  head=$(git rev-parse --verify -q HEAD) || die "repository has no commits."
+
+  local tmp_index=$tmpdir/index
+
+  local patch hline message base created base_commit base_tree
+  local tree i_commit w_commit restored=0 failed=0
+  for patch in $patches; do
+    message="" base="" created=""
+
+    # Read the comment header written by backup
+    while IFS= read -r hline; do
+      [[ $hline == '# '* ]] || break
+      case $hline in
+        '# Message: '*) message=${hline#'# Message: '} ;;
+        '# Base:    '*) base=${${hline#'# Base:    '}// /} ;;
+        '# Created: '*) created=${hline#'# Created: '} ;;
+      esac
+    done < $patch
+    [[ -n $message ]] || message="Restored from ${patch:t}"
+
+    # Base recorded before a history rewrite: map it to the rewritten commit.
+    # (filter-repo writes all zeros for commits it dropped; skip those.)
+    if [[ -n $base && -n ${commit_map[$base]-} && ${commit_map[$base]} != 0## ]]; then
+      base=${commit_map[$base]}
+    fi
+
+    # Apply against the original base commit if this repo has it,
+    # otherwise fall back to the current HEAD.
+    if [[ -n $base ]] && git cat-file -e "$base^{commit}" 2>/dev/null; then
+      base_commit=$base
+    else
+      print -u2 "  note: base ${base:-<unknown>} not found for ${patch:t}; using HEAD"
+      base_commit=$head
+    fi
+
+    if (( dry_run )); then
+      print -r -- "  would restore ${patch:t}  ($message)"
+      continue
+    fi
+
+    # Build the stash's tree in a throwaway index so the real index and
+    # working tree are never touched.
+    rm -f -- $tmp_index
+    if ! GIT_INDEX_FILE=$tmp_index git read-tree "$base_commit" ||
+       ! GIT_INDEX_FILE=$tmp_index git apply --cached --binary -- $patch 2>$tmpdir/err; then
+      print -u2 "  FAILED ${patch:t}: $(<$tmpdir/err)"
+      (( ++failed ))
+      continue
+    fi
+    tree=$(GIT_INDEX_FILE=$tmp_index git write-tree)
+    base_tree=$(git rev-parse "$base_commit^{tree}")
+
+    # A stash is a merge commit W (working tree) with parents
+    # base and I (index state). The index state is restored as "unchanged".
+    w_commit=$(
+      if [[ -n $created ]]; then
+        export GIT_AUTHOR_DATE=$created GIT_COMMITTER_DATE=$created
+      fi
+      i_commit=$(git commit-tree $base_tree -p $base_commit -m "index on $message")
+      git commit-tree $tree -p $base_commit -p $i_commit -m "$message"
+    )
+
+    git stash store -m "$message" $w_commit
+    print -r -- "  restored ${patch:t}"
+    (( ++restored ))
+  done
+
+  if (( dry_run )); then
+    print "Dry run: $#patches stash(es) would be restored from $dir/"
+  else
+    print "Restored $restored stash(es) from $dir/"
+    if (( failed )); then
+      print -u2 "$failed patch(es) could not be applied; see messages above."
+      return 1
+    fi
+  fi
+}
+
+# ------------------------------------------------------------------ main ----
+
+(( $# )) || usage
+subcommand=$1; shift
+case $subcommand in
+  backup)        cmd_backup "$@" ;;
+  restore)       cmd_restore "$@" ;;
+  -h|--help|help) usage ;;
+  *)             print -u2 "Unknown command: $subcommand"; usage ;;
+esac

@@ -8,8 +8,8 @@ insert_final_newline = true
 indent_style = space
 indent_size = 4
 
-# zsh scripts, specs and the justfile use two spaces
-[{bin/*,*.zsh,*.sh,justfile}]
+# zsh scripts and specs use two spaces
+[{bin/*,*.zsh,*.sh}]
 indent_size = 2
 
 [*.nix]

@@ -12,9 +12,9 @@ Describe 'git-email-migrate migration'
   t() { "$@" || { printf 'fixture failed at: %s\n' "$*" >&2; return 1; }; }
   count() { wc -l | tr -d ' '; }
 
-  # Three repos on "machine" $T/m1, two of them with a GitHub-like remote
-  # under $T/remote/me, plus worktrees under $T/wt. The expected trees and
-  # blobs are recorded in exp_* before anything is migrated.
+  # Four repos on "machine" $T/m1, three of them clones of two GitHub-like
+  # remotes under $T/remote/me, plus worktrees under $T/wt. The expected
+  # trees and blobs are recorded in exp_* before anything is migrated.
   build_fixture() {
     make_temp
     export TMPDIR="$T" GEM_WORK="$T/work"
@@ -63,6 +63,13 @@ Describe 'git-email-migrate migration'
     exp_feature=$(git rev-parse 'feature^{tree}')
     exp_s1=$(git rev-parse 'stash@{1}^{tree}')
     exp_s0a=$(git rev-parse 'stash@{0}:a.txt')
+
+    # A second clone of the same repo on the same machine, with its own
+    # unpushed commit on main. Its wip branch must not replace proj's.
+    t git clone -q "$url" "$T/m1/proj-copy" 2>/dev/null || return 1
+    cd "$T/m1/proj-copy" || return 1
+    printf 'copy\n' > c.txt; t git add c.txt && t git commit -qm 'copy work on main' || return 1
+    exp_copy_main=$(git rev-parse 'main^{tree}')
 
     # A local-only repo with worktrees and a stash
     t git init -q "$T/m1/notes" || return 1
@@ -290,6 +297,25 @@ EOF
 
     It 'rewrites the remote'
       When call remote_emails
+      The output should eq new@example.net
+    End
+  End
+
+  Describe 'second clone of the GitHub repo'
+    c() { git -C "$T/m1/proj-copy" "$@"; }
+
+    It 'keeps its own unpushed commit on main'
+      When call c log -1 --format=%s main
+      The output should eq 'copy work on main'
+    End
+
+    It 'keeps the contents of its main'
+      When call c rev-parse 'main^{tree}'
+      The output should eq "$exp_copy_main"
+    End
+
+    It 'rewrites its unpushed commit'
+      When call c log -1 --format=%ae main
       The output should eq new@example.net
     End
   End

@@ -26,7 +26,8 @@
 #                             $WORK/urls-<host>.txt
 #   2. prepare [-x] ROOT...   (every machine)  back up each GitHub repo, record
 #                             its branches, push branches that differ from
-#                             origin as wip/<host>/<branch>
+#                             origin as wip/<host>/<clone>/<branch>, <clone>
+#                             being a hash of the repo's folder
 #   3. rewrite [-x] [-f FILE] URL...
 #                             (ONE machine)    mirror-clone, filter-repo, verify,
 #                             force-push; saves commit maps to $WORK/maps/.
@@ -311,6 +312,10 @@ url_key() {
 
 path_hash() { local h; h=$(print -rn -- $1 | git hash-object --stdin); print -r -- ${h[1,8]} }
 
+# wip_prefix R : where 'prepare' pushes R's branches on origin. The folder
+# hash keeps two clones of one repo on the same machine apart.
+wip_prefix() { print -r -- "wip/$host/$(path_hash $1)" }
+
 # Per-repo-folder key for state files (same repo may be cloned twice)
 state_key() {
   local url
@@ -503,9 +508,10 @@ cmd_inventory() {
 }
 
 prepare_one() {
-  local r=$1 skey st n b sha rsha l head bk rec wt
+  local r=$1 skey st n b sha rsha l head bk rec wt wp
   local -a recs refspecs wts
   skey=$(state_key $r)
+  wp=$(wip_prefix $r)
   st=$WORK/state/$host
   bk=$WORK/backups/$host/$skey-$stamp.tar.gz
   info "• ${(D)r}"
@@ -526,12 +532,12 @@ prepare_one() {
       recs+=("$b $sha synced")
     else
       recs+=("$b $sha wip")
-      refspecs+=("refs/heads/${b}:refs/heads/wip/$host/$b")
+      refspecs+=("refs/heads/${b}:refs/heads/$wp/$b")
     fi
   done
   step "back up → ${(D)bk}"
   for l in $recs; do
-    if [[ $l == *' wip' ]]; then step "branch ${l%% *}: push as wip/$host/${l%% *}"
+    if [[ $l == *' wip' ]]; then step "branch ${l%% *}: push as $wp/${l%% *}"
     else step "branch ${l%% *}: same as origin"; fi
   done
   # A detached checkout may be on a commit no branch contains: push it too,
@@ -539,8 +545,8 @@ prepare_one() {
   head=$(git -C $r symbolic-ref -q --short HEAD)
   if [[ -z $head ]] && sha=$(git -C $r rev-parse -q --verify HEAD); then
     head="detached $sha"
-    refspecs+=("${sha}:refs/heads/wip/$host/detached-$(path_hash $r)")
-    step "checkout: detached — push as wip/$host/detached-$(path_hash $r)"
+    refspecs+=("${sha}:refs/heads/$wp/detached-$(path_hash $r)")
+    step "checkout: detached — push as $wp/detached-$(path_hash $r)"
   fi
   worktrees $r
   wts=( $reply )
@@ -549,8 +555,8 @@ prepare_one() {
     if [[ -n $b ]]; then
       step "worktree ${(D)wt}: branch $b"
     else
-      refspecs+=("${sha}:refs/heads/wip/$host/detached-$(path_hash $wt)")
-      step "worktree ${(D)wt}: detached — push as wip/$host/detached-$(path_hash $wt)"
+      refspecs+=("${sha}:refs/heads/$wp/detached-$(path_hash $wt)")
+      step "worktree ${(D)wt}: detached — push as $wp/detached-$(path_hash $wt)"
     fi
   done
   (( execute )) || return 0
@@ -650,13 +656,14 @@ cmd_rewrite() {
 
 reclone_one() {
   local r=$1 url key skey st map n line b sha state src head def old stashdir who cur_b cur_sha bad=0
-  local rec wt dst src_dir nsha
+  local rec wt dst src_dir nsha wp
   local -A recorded skip_wt
   local -a manifest missing leftovers hooks extra_remotes wts moved repair_paths lo_dirs
   info "• ${(D)r}"
   url=$(git -C $r remote get-url origin) || return 1
   key=$(url_key $url) || return 1
   skey=$(state_key $r)
+  wp=$(wip_prefix $r)
   st=$WORK/state/$host
   map=$WORK/maps/$key.commit-map
   if [[ -e $st/$skey.recloned ]]; then step "already recloned — skipping"; return 0; fi
@@ -719,7 +726,7 @@ reclone_one() {
   stashdir=$WORK/stashes/$host/$skey
   step "move to ${(D)old}, fresh clone from origin"
   for line in $manifest; do
-    if [[ $line == *' wip' ]]; then step "branch ${line%% *}: from wip/$host/${line%% *}"
+    if [[ $line == *' wip' ]]; then step "branch ${line%% *}: from $wp/${line%% *}"
     else step "branch ${line%% *}: from origin"; fi
   done
   if [[ $head == 'detached '* ]]; then step "check out the rewritten commit (detached)"
@@ -773,7 +780,7 @@ reclone_one() {
   for line in $manifest; do
     b=${line%% *} state=${line##* }
     src=refs/remotes/origin/$b
-    [[ $state == wip ]] && src=refs/remotes/origin/wip/$host/$b
+    [[ $state == wip ]] && src=refs/remotes/origin/$wp/$b
     if git -C $r rev-parse -q --verify $src >/dev/null; then
       git -C $r branch -q -f --no-track $b $src
       if git -C $r rev-parse -q --verify refs/remotes/origin/$b >/dev/null; then
@@ -984,14 +991,15 @@ cmd_verify() {
 }
 
 cleanup_one() {
-  local r=$1 skey
+  local r=$1 skey wp
   local -a refs
   info "• ${(D)r}"
   skey=$(state_key $r)
+  wp=$(wip_prefix $r)
   if [[ ! -e $WORK/state/$host/$skey.recloned ]]; then step "not recloned on this machine — skipping"; return 0; fi
-  lines git -C $r ls-remote --refs origin "refs/heads/wip/$host/*"
+  lines git -C $r ls-remote --refs origin "refs/heads/$wp/*"
   refs=( ${reply#*$'\t'} )
-  if (( ! $#refs )); then step "no wip/$host branches on origin"; return 0; fi
+  if (( ! $#refs )); then step "no $wp branches on origin"; return 0; fi
   step "delete on origin: ${(j:, :)${refs#refs/heads/}}"
   (( execute )) || return 0
   git -C $r push -q origin --delete $refs || { err "delete failed"; return 1 }

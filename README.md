@@ -83,3 +83,17 @@ tar, xz, …) first on the tool's own `PATH`, so nothing else needs installing.
 On a Nix host, a copy from `install.zsh` in `~/.local/bin` comes before the
 Nix profile on `PATH`, so the copy runs instead of the Nix one.
 `install.zsh -u` removes it.
+
+## Tests
+
+The [ShellSpec](https://shellspec.info) specs in `tests/spec/` run against
+`bin/` in this checkout, or against `$SCRIPTS_BIN` when that is set:
+
+```sh
+just test                            # this checkout (in the dev shell)
+SCRIPTS_BIN=~/.local/bin just test   # an installed copy
+just check                           # nix flake check: build the package, run the specs against it
+```
+
+`git-email-migrate selftest` is one of the specs; it rehearses every phase of
+a migration on throwaway repos.

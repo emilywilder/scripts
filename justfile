@@ -15,3 +15,13 @@ install *ARGS:
 [group("install")]
 uninstall *ARGS:
     ./install.zsh -u {{ARGS}}
+
+# Run the specs against this checkout, e.g. `SCRIPTS_BIN=~/.local/bin just test`.
+[group("tests")]
+test *ARGS:
+    nix develop -c shellspec -c tests {{ARGS}}
+
+# Build the package and run the specs against it.
+[group("tests")]
+check:
+    nix flake check

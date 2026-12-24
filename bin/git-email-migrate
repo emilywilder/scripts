@@ -8,9 +8,10 @@
 # git-stash-backup next to itself, then on PATH.
 #
 # Commands that change anything are a DRY RUN unless you add -x.
+# Before a real migration, run the scripts repo's tests on each machine
+# (just test): they rehearse every phase on throwaway repos.
 #
 #   init                      write a settings template to $WORK/config.zsh
-#   selftest                  rehearse every phase on throwaway repos (run first!)
 #   scan [-t TERM]... [-n N | -a] [-C LINES] [-o FILE] REPO|FOLDER|URL...
 #                             show every address and name in the whole history,
 #                             where it is, and what your settings would do to it;
@@ -105,7 +106,7 @@ die()  { print -ru2 -- "error: $*"; exit 1 }
 usage() {
   local st=${1:-2} fd=2
   (( st )) || fd=1
-  print -u$fd "Usage: $prog init | selftest"
+  print -u$fd "Usage: $prog init"
   print -u$fd "       $prog scan [-t TERM]... [-n N | -a] [-C LINES] [-o FILE] REPO|FOLDER|URL..."
   print -u$fd "       $prog inventory ROOT..."
   print -u$fd "       $prog prepare [-x] ROOT..."
@@ -412,7 +413,7 @@ replace_in_paths=0
 #   replace = change binary files anyway (keys and certificates still stop it)
 binary_mentions=stop
 EOF
-  info "Wrote $cfg — edit it, then run: $prog selftest"
+  info "Wrote $cfg — edit it, then check it with: $prog scan ROOT..."
 }
 
 cmd_scan() {
@@ -1005,167 +1006,6 @@ cmd_cleanup() {
   for_each origin cleanup_one
 }
 
-# ----------------------------------------------------------- selftest ----
-
-cmd_selftest() {
-  need_filter_repo
-  need_stash_script
-  need_engine
-  local T rc
-  T=$(mktemp -d "${TMPDIR:-/tmp}/gem-selftest.XXXXXX") || die "mktemp failed"
-  info "Self-test in $T"
-  (
-    t() { "$@" || { print -ru2 -- "SELFTEST FAILED at: $*"; exit 1 } }
-    check() { [[ $1 == $2 ]] || { print -ru2 -- "SELFTEST FAILED: $3 (got '$1', expected '$2')"; exit 1 } }
-    export GIT_CONFIG_GLOBAL=$T/gitconfig GIT_CONFIG_NOSYSTEM=1 GEM_WORK=$T/work
-    export GEM_STASH_SCRIPT=$stash_script
-    git config --global user.name 'Old Name'
-    git config --global user.email old@example.com
-    git config --global init.defaultBranch main
-    git config --global advice.detachedHead false
-    mkdir -p $T/remote/me $T/m1 $GEM_WORK
-    local url=file://$T/remote/me/proj.git
-    t git init -q --bare $T/remote/me/proj.git
-
-    # A GitHub-like repo with pushed history, an annotated tag, a trailer,
-    # an unpushed branch, an unpushed commit on main and two stashes.
-    t git clone -q $url $T/m1/proj 2>/dev/null
-    cd $T/m1/proj
-    print one > a.txt; t git add a.txt; t git commit -qm first
-    print two >> a.txt; t git commit -qam $'second\n\nUses old_key_name\nSigned-off-by: Old Name <old@example.com>'
-    t git tag -a v1 -m 'release v1'
-    printf 'bin\0ary' > b.bin; t git add b.bin; t git commit -qm third
-    t git push -q --tags origin main
-    t git switch -qc feature; print feat > f.txt; t git add f.txt; t git commit -qm 'feature work'
-    t git switch -q main; print local >> a.txt; t git commit -qam 'unpushed on main'
-    # Worktrees: one on an unpushed branch outside the repo folder, one
-    # detached on a commit no branch has, inside the repo folder.
-    t git branch side main~1
-    t git worktree add -q $T/wt/proj-side side
-    print side > $T/wt/proj-side/s.txt
-    t git -C $T/wt/proj-side add s.txt; t git -C $T/wt/proj-side commit -qm 'side work'
-    print '.wt/' >> .git/info/exclude
-    t git worktree add -q --detach $T/m1/proj/.wt/scratch main
-    print scratch > .wt/scratch/sc.txt
-    t git -C .wt/scratch add sc.txt; t git -C .wt/scratch commit -qm 'detached work'
-    local exp_side=$(git -C $T/wt/proj-side rev-parse 'HEAD^{tree}')
-    local exp_scratch=$(git -C .wt/scratch rev-parse 'HEAD^{tree}')
-    t git switch -q feature; print wip1 >> f.txt; t git stash push -q -m 'feature wip'
-    t git switch -q main; print wip2 >> a.txt; print new > untracked.txt
-    t git stash push -q -u -m 'main wip with untracked'
-    print 'secret=1' > .env
-    local exp_main=$(git rev-parse 'main^{tree}') exp_feature=$(git rev-parse 'feature^{tree}')
-    local exp_s1=$(git rev-parse 'stash@{1}^{tree}') exp_s0a=$(git rev-parse 'stash@{0}:a.txt')
-
-    # A local-only repo with a stash
-    t git init -q $T/m1/notes
-    cd $T/m1/notes
-    print n1 > n.txt; t git add n.txt; t git commit -qm 'note 1'
-    print n2 >> n.txt; t git commit -qm 'note 2' -a
-    t git branch extra
-    t git worktree add -q $T/wt/notes-extra extra
-    t git worktree add -q --detach $T/wt/notes-det HEAD
-    print d > $T/wt/notes-det/d.txt
-    t git -C $T/wt/notes-det add d.txt; t git -C $T/wt/notes-det commit -qm 'detached note'
-    local exp_notes_det=$(git -C $T/wt/notes-det rev-parse 'HEAD^{tree}')
-    print n3 >> n.txt; t git stash push -q -m 'note wip'
-    local exp_notes=$(git rev-parse 'HEAD^{tree}') exp_notes_s=$(git rev-parse 'stash@{0}^{tree}')
-
-    # Names and addresses in every kind of place, and a stash next to them
-    t git init -q --bare $T/remote/me/people.git
-    local purl=file://$T/remote/me/people.git
-    t git clone -q $purl $T/m1/people 2>/dev/null
-    cd $T/m1/people
-    print -l '# notes' 'By OLD NAME <Old@Example.com>, not Old Namesake' 'bold@example.com' > id.txt
-    printf '\xff\xfeO\0l\0d\0 \0N\0a\0m\0e\0\n\0' > utf16.txt
-    printf 'x\0Old Name\0' > data.bin
-    print 'ssh-ed25519 AAAA old@example.com' > old_key_name.pub
-    t git add .; t git commit -qm 'people by Old Name'
-    print 'mail: old@example.com' >> id.txt; t git commit -qam 'more'
-    t git push -q origin main
-    print 'also Old Name' >> id.txt; t git stash push -q -m 'stash by Old Name'
-    cd $T
-
-    cat > $GEM_WORK/config.zsh <<'EOF'
-old_emails=( 'old@example.com' )
-new_email='new@example.net'
-new_name='New Name'
-old_names=( 'Old Name' )
-replace_in_files=1
-replace_in_paths=1
-binary_mentions=keep
-extra_replacements=( 'old_key_name==>the old key' )
-EOF
-    info "--- scan";             t zsh -- $self scan -o $T/scan.txt $T/m1
-    info "--- inventory";        t zsh -- $self inventory $T/m1
-    info "--- prepare (dry)";    t zsh -- $self prepare $T/m1
-    info "--- prepare";          t zsh -- $self prepare -x $T/m1
-    info "--- rewrite (dry)";    t zsh -- $self rewrite $url $purl
-    info "--- rewrite";          t zsh -- $self rewrite -x $url $purl
-    git config --global user.name 'New Name'
-    git config --global user.email new@example.net
-    info "--- reclone (dry)";    t zsh -- $self reclone $T/m1
-    info "--- reclone";          t zsh -- $self reclone -x $T/m1
-    info "--- rewrite-local";    t zsh -- $self rewrite-local -x $T/m1
-    info "--- verify";           t zsh -- $self verify $T/m1
-    info "--- cleanup";          t zsh -- $self cleanup -x $T/m1
-
-    info "--- checking results"
-    cd $T/m1/proj
-    check "$(git rev-parse 'main^{tree}')" $exp_main "main contents"
-    check "$(git rev-parse 'feature^{tree}')" $exp_feature "feature contents"
-    check "$(git symbolic-ref --short HEAD)" main "checked-out branch"
-    check "$(git rev-parse --abbrev-ref 'main@{upstream}')" origin/main "main upstream"
-    check "$(git log -1 --format=%s main)" 'unpushed on main' "unpushed commit kept"
-    check "$(git log --all --format='%ae %ce' | sort -u)" 'new@example.net new@example.net' "all emails rewritten"
-    check "$(git log --all --format='%an' | sort -u)" 'New Name' "names rewritten"
-    check "$(git log --all --format=%B | grep -c 'Signed-off-by: New Name <new@example.net>')" 1 "trailer rewritten"
-    check "$(git log --all --format=%B | grep -c 'Uses the old key')" 1 "extra text rewritten"
-    check "$(git for-each-ref refs/tags --format='%(taggeremail)')" '<new@example.net>' "tagger rewritten"
-    check "$(git stash list | wc -l | tr -d ' ')" 2 "stash count"
-    check "$(git rev-parse 'stash@{1}^{tree}')" $exp_s1 "older stash contents"
-    check "$(git rev-parse 'stash@{1}^1')" "$(git rev-parse feature)" "older stash base mapped"
-    check "$(git rev-parse 'stash@{0}:a.txt')" $exp_s0a "newer stash contents"
-    check "$(git cat-file -t 'stash@{0}:untracked.txt')" blob "untracked file kept in stash"
-    check "$(git rev-parse 'stash@{0}^1')" "$(git rev-parse main)" "newer stash base mapped"
-    check "$(git ls-remote origin 'refs/heads/wip/*' | wc -l | tr -d ' ')" 0 "wip branches removed"
-    check "$(git -C $T/remote/me/proj.git log --all --format=%ae | sort -u)" new@example.net "remote rewritten"
-    check "$(git worktree list | wc -l | tr -d ' ')" 3 "worktrees recreated"
-    check "$(git -C $T/wt/proj-side symbolic-ref --short HEAD)" side "branch worktree on its branch"
-    check "$(git -C $T/wt/proj-side rev-parse 'HEAD^{tree}')" $exp_side "branch worktree contents"
-    check "$(git -C .wt/scratch rev-parse 'HEAD^{tree}')" $exp_scratch "detached worktree contents"
-    check "$(git -C .wt/scratch log -1 --format='%s %ae')" 'detached work new@example.net' "detached worktree commit rewritten"
-    local -a oldside; oldside=( $T/wt/proj-side.pre-email-migrate-*(N/) )
-    check $#oldside 1 "old branch worktree moved aside"
-    check "$(git -C $oldside[1] symbolic-ref --short HEAD)" side "old worktree still connected to the old repo"
-    cd $T/m1/notes
-    check "$(git worktree list | wc -l | tr -d ' ')" 3 "local repo worktrees kept"
-    check "$(git -C $T/wt/notes-det rev-parse 'HEAD^{tree}')" $exp_notes_det "local detached worktree contents"
-    check "$(git -C $T/wt/notes-det log -1 --format=%ae)" new@example.net "local detached worktree rewritten"
-    check "$(git -C $T/wt/notes-extra status --porcelain --untracked-files=no | wc -l | tr -d ' ')" 0 "local branch worktree clean"
-    check "$(git branch --list 'gem-detached-*' | wc -l | tr -d ' ')" 0 "temporary branches removed"
-    check "$(git rev-parse 'HEAD^{tree}')" $exp_notes "local repo contents"
-    check "$(git rev-parse 'stash@{0}^{tree}')" $exp_notes_s "local repo stash"
-    check "$(git log --all --format=%ae | sort -u)" new@example.net "local repo rewritten"
-    cd $T/m1/people
-    check "$(sed -n 2p id.txt)" 'By New Name <new@example.net>, not Old Namesake' "name and address in a file"
-    check "$(sed -n 3p id.txt)" 'bold@example.com' "someone else's similar address kept"
-    check "$(git show HEAD~1:id.txt | wc -l | tr -d ' ')" 3 "older version kept"
-    check "$(tr -d '\0' < utf16.txt | tail -c +3)" 'New Name' "name in a UTF-16 file"
-    check "$(tr '\0' ' ' < data.bin)" 'x Old Name ' "binary file kept"
-    check "$(<'the old key.pub')" 'ssh-ed25519 AAAA new@example.net' "key comment and file name"
-    check "$(git log -1 --format=%s HEAD~1)" 'people by New Name' "name in a message"
-    check "$(git stash list --format=%gs)" 'On main: stash by New Name' "name in a stash message"
-    check "$(git show 'stash@{0}:id.txt' | tail -1)" 'also New Name' "name in stashed changes"
-    check "$(grep -c 'By OLD NAME <Old@Example.com>' $T/scan.txt | sed 's/[1-9].*/found/')" found "scan shows the line"
-    info ""
-    info "SELFTEST PASSED"
-  )
-  rc=$?
-  if (( rc == 0 )); then rm -rf -- $T; else print -u2 "Left the test folder for inspection: $T"; fi
-  return $rc
-}
-
 # --------------------------------------------------------------- main ----
 
 (( $# )) || usage
@@ -1179,7 +1019,6 @@ url_files=( ${opt_f:#-f} )
 
 case $cmd in
   init)          cmd_init ;;
-  selftest)      cmd_selftest ;;
   inventory)     cmd_inventory "$@" ;;
   prepare)       cmd_prepare "$@" ;;
   rewrite)       cmd_rewrite "$@" ;;

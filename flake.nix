@@ -25,6 +25,33 @@
         default = scripts;
       });
 
+      # The specs, run against the built package rather than the checkout
+      checks = forAllSystems (pkgs: {
+        default =
+          pkgs.runCommand "scripts-specs"
+            {
+              src = nixpkgs.lib.fileset.toSource {
+                root = ./.;
+                fileset = ./tests;
+              };
+              nativeBuildInputs = [
+                pkgs.shellspec
+                pkgs.zsh
+                pkgs.git
+                pkgs.git-filter-repo
+                pkgs.coreutils
+                pkgs.findutils
+              ];
+            }
+            ''
+              export HOME=$TMPDIR
+              cp -r $src/tests tests
+              chmod -R u+w tests
+              SCRIPTS_BIN=${scriptsFor pkgs}/bin shellspec -c tests --no-color
+              touch $out
+            '';
+      });
+
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShellNoCC {
           packages = [

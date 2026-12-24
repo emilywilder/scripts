@@ -31,3 +31,28 @@ A tool finds its helpers relative to itself in `../lib/<tool>/`, so the same
 layout works from a checkout, an installed copy and the Nix package.
 `git-email-migrate` is the only tool with helpers so far: `gem_engine.py`,
 which git-filter-repo imports by that name.
+
+## Install
+
+### Without Nix
+
+```sh
+git clone https://github.com/emilywilder/scripts.git
+cd scripts
+./install.zsh          # or: just install
+```
+
+`install.zsh` copies every tool into `$XDG_BIN_HOME` (`~/.local/bin` when that
+isn't set), and each tool's helpers into the `lib/<tool>/` folder beside it.
+The files are copies, not symlinks, so the installed tools don't change while
+you work in the checkout. Run it again after pulling to update them.
+
+```
+./install.zsh [-n] [-d DIR] [NAME...]          install or update
+./install.zsh -u [-f] [-n] [-d DIR] [NAME...]  uninstall
+  -d DIR  bin folder        -n  dry run        NAME  only these tools
+  -u      uninstall         -f  with -u, also remove copies you've edited
+```
+
+It warns when the folder isn't on your `PATH`, or when another copy of a tool
+comes earlier on `PATH` and would run instead.

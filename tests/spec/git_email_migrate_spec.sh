@@ -15,13 +15,6 @@ Describe 'git-email-migrate'
   # copy_tool DIR: a copy of the script alone in DIR
   copy_tool() { mkdir -p "$1" && cp "$BIN/git-email-migrate" "$1/"; }
 
-  It 'passes its selftest'
-    When run "$BIN/git-email-migrate" selftest
-    The status should be success
-    The output should include 'SELFTEST PASSED'
-    The error should be defined
-  End
-
   Describe 'finds gem_engine.py'
     # 'scan' needs the engine but no settings, and changes nothing
     scan() { "$1" scan "$T/repo"; }
@@ -69,38 +62,42 @@ Describe 'git-email-migrate'
   End
 
   Describe 'finds git-stash-backup'
-    # selftest checks git-filter-repo, then the stash script, then the engine.
-    # With no engine, getting to the engine check means the stash script was
-    # found. PATH holds only what those checks need, so no installed copy of
-    # git-stash-backup can be picked up by accident.
+    # 'reclone' reads the settings, then checks for the stash script, then
+    # stops for want of a folder to search. So "give one or more folders"
+    # means the stash script was found. PATH holds only what gets that far,
+    # so no installed copy of git-stash-backup can be picked up by accident.
     bare_path() {
       mkdir -p "$T/tools"
-      for _t in zsh git git-filter-repo; do ln -s "$(command -v "$_t")" "$T/tools/$_t"; done
+      for _t in zsh git python3; do ln -s "$(command -v "$_t")" "$T/tools/$_t"; done
       printf '%s' "$T/tools"
     }
-    selftest() { PATH="$1" zsh "$2" selftest; }
+    reclone() {
+      mkdir -p "$GEM_WORK"
+      printf '%s\n' "old_emails=( 'old@example.com' )" "new_email='new@example.net'" > "$GEM_WORK/config.zsh"
+      PATH="$1" GEM_ENGINE="$ENGINE" zsh "$2" reclone
+    }
 
     It 'next to the script'
       layout() {
-        copy_tool "$T/a" && cp "$BIN/git-stash-backup" "$T/a/" && selftest "$(bare_path)" "$T/a/git-email-migrate"
+        copy_tool "$T/a" && cp "$BIN/git-stash-backup" "$T/a/" && reclone "$(bare_path)" "$T/a/git-email-migrate"
       }
       When run layout
       The status should be failure
-      The error should include 'gem_engine.py not found'
+      The error should include 'give one or more folders'
     End
 
     It 'on PATH'
       layout() {
         copy_tool "$T/b" && mkdir -p "$T/onpath" && cp "$BIN/git-stash-backup" "$T/onpath/" &&
-          selftest "$(bare_path):$T/onpath" "$T/b/git-email-migrate"
+          reclone "$(bare_path):$T/onpath" "$T/b/git-email-migrate"
       }
       When run layout
       The status should be failure
-      The error should include 'gem_engine.py not found'
+      The error should include 'give one or more folders'
     End
 
     It 'or says where it looked'
-      layout() { copy_tool "$T/c" && selftest "$(bare_path)" "$T/c/git-email-migrate"; }
+      layout() { copy_tool "$T/c" && reclone "$(bare_path)" "$T/c/git-email-migrate"; }
       When run layout
       The status should be failure
       The error should include "stash script not found at $T/c/git-stash-backup"

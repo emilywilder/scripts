@@ -107,3 +107,17 @@ Describe 'git-email-migrate'
     End
   End
 End
+
+Describe 'git-email-migrate usage'
+  It 'prints help on stdout and succeeds with -h'
+    When run "$BIN/git-email-migrate" -h
+    The status should be success
+    The output should start with 'Usage: git-email-migrate'
+  End
+
+  It 'prints usage on stderr and exits 2 with no command'
+    When run "$BIN/git-email-migrate"
+    The status should eq 2
+    The error should start with 'Usage: git-email-migrate'
+  End
+End

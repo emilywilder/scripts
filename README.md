@@ -56,3 +56,30 @@ you work in the checkout. Run it again after pulling to update them.
 
 It warns when the folder isn't on your `PATH`, or when another copy of a tool
 comes earlier on `PATH` and would run instead.
+
+### With Nix
+
+```sh
+nix profile install github:emilywilder/scripts    # all tools on PATH
+nix shell github:emilywilder/scripts -c git-email-migrate selftest
+```
+
+From a flake (as [nixfiles](https://github.com/emilywilder/nixfiles) does),
+add the input and apply its overlay, which provides `pkgs.scripts`:
+
+```nix
+inputs.scripts = {
+  url = "github:emilywilder/scripts";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+# …
+nixpkgs.overlays = [ inputs.scripts.overlays.default ];
+home.packages = [ pkgs.scripts ];
+```
+
+The package puts each tool's dependencies (git, git-filter-repo, python3,
+tar, xz, …) first on the tool's own `PATH`, so nothing else needs installing.
+
+On a Nix host, a copy from `install.zsh` in `~/.local/bin` comes before the
+Nix profile on `PATH`, so the copy runs instead of the Nix one.
+`install.zsh -u` removes it.

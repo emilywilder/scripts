@@ -94,3 +94,17 @@ Describe 'git-stash-backup'
     End
   End
 End
+
+Describe 'git-stash-backup usage'
+  It 'prints help on stdout and succeeds with -h'
+    When run "$BIN/git-stash-backup" -h
+    The status should be success
+    The output should start with 'Usage: git-stash-backup'
+  End
+
+  It 'prints usage on stderr and exits 2 with no command'
+    When run "$BIN/git-stash-backup"
+    The status should eq 2
+    The error should start with 'Usage: git-stash-backup'
+  End
+End

@@ -101,18 +101,21 @@ warn() { print -ru2 -- "  warning: $*" }
 err()  { print -ru2 -- "  error: $*" }
 die()  { print -ru2 -- "error: $*"; exit 1 }
 
+# usage [STATUS]: 0 = asked for help (stdout), else misuse (stderr, default 2)
 usage() {
-  print -u2 "Usage: $prog init | selftest"
-  print -u2 "       $prog scan [-t TERM]... [-n N | -a] [-C LINES] [-o FILE] REPO|FOLDER|URL..."
-  print -u2 "       $prog inventory ROOT..."
-  print -u2 "       $prog prepare [-x] ROOT..."
-  print -u2 "       $prog rewrite [-x] [-f URLFILE]... [URL...]"
-  print -u2 "       $prog reclone [-x] ROOT..."
-  print -u2 "       $prog rewrite-local [-x] ROOT..."
-  print -u2 "       $prog verify ROOT..."
-  print -u2 "       $prog cleanup [-x] ROOT..."
-  print -u2 "See the comment at the top of $self for the order to run them in."
-  exit 2
+  local st=${1:-2} fd=2
+  (( st )) || fd=1
+  print -u$fd "Usage: $prog init | selftest"
+  print -u$fd "       $prog scan [-t TERM]... [-n N | -a] [-C LINES] [-o FILE] REPO|FOLDER|URL..."
+  print -u$fd "       $prog inventory ROOT..."
+  print -u$fd "       $prog prepare [-x] ROOT..."
+  print -u$fd "       $prog rewrite [-x] [-f URLFILE]... [URL...]"
+  print -u$fd "       $prog reclone [-x] ROOT..."
+  print -u$fd "       $prog rewrite-local [-x] ROOT..."
+  print -u$fd "       $prog verify ROOT..."
+  print -u$fd "       $prog cleanup [-x] ROOT..."
+  print -u$fd "See the comment at the top of $self for the order to run them in."
+  exit $st
 }
 
 # lines CMD... : non-empty output lines of CMD in $reply
@@ -1184,6 +1187,6 @@ case $cmd in
   rewrite-local) cmd_rewrite_local "$@" ;;
   verify)        cmd_verify "$@" ;;
   cleanup)       cmd_cleanup "$@" ;;
-  -h|--help|help) usage ;;
+  -h|--help|help) usage 0 ;;
   *)             print -u2 "Unknown command: $cmd"; usage ;;
 esac

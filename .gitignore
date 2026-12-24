@@ -1,0 +1,7 @@
+# nix build output
+/result
+/result-*
+# direnv cache (use flake)
+/.direnv/
+# python bytecode
+__pycache__/

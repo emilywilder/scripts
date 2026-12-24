@@ -1,0 +1,33 @@
+# scripts
+
+Standalone command-line tools: one command per tool, any language, no build
+step. Shell configuration and functions that have to run inside the shell
+live in [dotfiles](https://github.com/emilywilder/dotfiles) instead; tools that
+need packaging of their own get their own repo.
+
+## Tools
+
+| Command | What it does | Needs |
+| ------- | ------------ | ----- |
+| `git-stash-backup` | Back up every stash of a repo as a named patch, and restore them as real stashes, optionally through a git-filter-repo commit map. Also `git stash-backup`. | zsh, git, tar, xz |
+| `git-email-migrate` | Replace old email addresses and names in the history of all your repos, on every machine, keeping branches, stashes and worktrees. Run `git-email-migrate selftest` first. | zsh, git, git-filter-repo, python3 (3.8+), tar, `git-stash-backup` |
+| `git-find-by-remote` | List the git repos in a folder whose remote URLs match (or with `-v`, don't match) a regex. Also `git find-by-remote`. | zsh, git, grep |
+
+Every command prints its usage with `-h` (or with no arguments); the comment at
+the top of each file has the details.
+
+Because each name starts with `git-`, git also runs it as a subcommand once it
+is on your `PATH`: `git stash-backup restore …`.
+
+## Layout
+
+```
+bin/<tool>          the command: executable, no extension, a shebang for its interpreter
+lib/<tool>/         private helper files a tool needs, if any
+tests/              ShellSpec specs
+```
+
+A tool finds its helpers relative to itself in `../lib/<tool>/`, so the same
+layout works from a checkout, an installed copy and the Nix package.
+`git-email-migrate` is the only tool with helpers so far: `gem_engine.py`,
+which git-filter-repo imports by that name.

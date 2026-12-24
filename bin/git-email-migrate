@@ -1,0 +1,1189 @@
+#!/usr/bin/env zsh
+# git-email-migrate — replace old email addresses and names with new ones
+# across all your git repos and machines, keeping branches and stashes.
+#
+# This script handles the repos; gem_engine.py finds and replaces the text.
+# It looks for gem_engine.py in ../lib/git-email-migrate/ (as installed by the
+# scripts repo or its Nix package), then next to itself, and for
+# git-stash-backup next to itself, then on PATH.
+#
+# Commands that change anything are a DRY RUN unless you add -x.
+#
+#   init                      write a settings template to $WORK/config.zsh
+#   selftest                  rehearse every phase on throwaway repos (run first!)
+#   scan [-t TERM]... [-n N | -a] [-C LINES] [-o FILE] REPO|FOLDER|URL...
+#                             show every address and name in the whole history,
+#                             where it is, and what your settings would do to it;
+#                             changes nothing, and works before 'init'.
+#                               -t TERM   also look for TERM (repeatable)
+#                               -n N      examples per term (default 5); -a: all
+#                               -C LINES  lines of context (default 1)
+#                               -o FILE   write the report to FILE
+#
+#   1. inventory ROOT...      (every machine)  list repos, stashes, unpushed
+#                             branches, mentions of old text; writes
+#                             $WORK/urls-<host>.txt
+#   2. prepare [-x] ROOT...   (every machine)  back up each GitHub repo, record
+#                             its branches, push branches that differ from
+#                             origin as wip/<host>/<branch>
+#   3. rewrite [-x] [-f FILE] URL...
+#                             (ONE machine)    mirror-clone, filter-repo, verify,
+#                             force-push; saves commit maps to $WORK/maps/.
+#                             Dry run does the real rewrite in a temp folder
+#                             and reports, without pushing.
+#      → copy $WORK/maps/ to every other machine
+#   4. reclone [-x] ROOT...   (every machine)  back up stashes, move each repo
+#                             to <repo>.pre-email-migrate-<date>, fresh clone,
+#                             restore branches, upstreams, checked-out branch and
+#                             stashes; lists untracked/ignored files to copy back
+#   5. rewrite-local [-x] ROOT...
+#                             (every machine)  rewrite repos with no remote in
+#                             place (backup + stashes handled)
+#
+# Worktrees ('git worktree add'): found through their main repo. 'prepare'
+# pushes detached worktree checkouts too; 'reclone' moves each old worktree
+# to <path>.pre-email-migrate-<date> (still connected to the old repo) and
+# recreates it on the same branch or rewritten commit; 'rewrite-local'
+# updates them in place. Uncommitted changes in any worktree block 'reclone'
+# and 'rewrite-local' — stash them first (stashes are shared and carried over).
+#   6. verify ROOT...         (every machine)  check nothing old remains
+#   7. cleanup [-x] ROOT...   (every machine)  delete this host's wip/ branches
+#
+# Before step 4, set your global identity:  git config --global user.email NEW
+# Don't commit, push or pull between step 2 and step 4 on any machine.
+#
+# Environment: GEM_WORK (default ~/git-email-migrate), GEM_STASH_SCRIPT
+# (default: git-stash-backup next to this script, else on PATH), GEM_ENGINE
+# (default: ../lib/git-email-migrate/gem_engine.py, else gem_engine.py next
+# to this script), GEM_PYTHON (default: python3).
+# Needs: git, python3, git-filter-repo, tar, zsh
+#   (nix-shell -p git-filter-repo python3).
+
+emulate -R zsh
+setopt no_unset pipe_fail extended_glob
+zmodload zsh/datetime
+zmodload zsh/zutil
+
+prog=${0:t}
+self=${0:A}
+host=${${HOST:-$(hostname)}%%.*}
+WORK=${GEM_WORK:-$HOME/git-email-migrate}
+if [[ -n ${GEM_STASH_SCRIPT-} ]]; then
+  stash_script=$GEM_STASH_SCRIPT
+elif [[ -r ${self:h}/git-stash-backup || -z ${commands[git-stash-backup]-} ]]; then
+  stash_script=${self:h}/git-stash-backup
+else
+  stash_script=${commands[git-stash-backup]:A}
+fi
+stamp=$(strftime %Y%m%d-%H%M%S $EPOCHSECONDS)
+execute=0
+
+engine_places=( ${self:h:h}/lib/git-email-migrate/gem_engine.py ${self:h}/gem_engine.py )
+engine=${GEM_ENGINE-}
+if [[ -z $engine ]]; then             # the first place that has it
+  for engine in $engine_places; do [[ -r $engine ]] && break; done
+  [[ -r $engine ]] || engine=$engine_places[1]
+fi
+engine=${engine:a}
+python=${GEM_PYTHON:-python3}
+typeset -a old_emails old_names extra_replacements repos reply m_notes
+typeset -A cmap
+new_email="" new_name="" replace_in_files=0 replace_in_paths=0 binary_mentions=stop
+rules="" m_total=0 m_detail=""
+
+tmp=""   # scratch folder for 'rewrite' dry runs
+
+# ------------------------------------------------------------- helpers ----
+
+info() { print -r -- "$*" }
+step() { print -r -- "    $*" }
+warn() { print -ru2 -- "  warning: $*" }
+err()  { print -ru2 -- "  error: $*" }
+die()  { print -ru2 -- "error: $*"; exit 1 }
+
+usage() {
+  print -u2 "Usage: $prog init | selftest"
+  print -u2 "       $prog scan [-t TERM]... [-n N | -a] [-C LINES] [-o FILE] REPO|FOLDER|URL..."
+  print -u2 "       $prog inventory ROOT..."
+  print -u2 "       $prog prepare [-x] ROOT..."
+  print -u2 "       $prog rewrite [-x] [-f URLFILE]... [URL...]"
+  print -u2 "       $prog reclone [-x] ROOT..."
+  print -u2 "       $prog rewrite-local [-x] ROOT..."
+  print -u2 "       $prog verify ROOT..."
+  print -u2 "       $prog cleanup [-x] ROOT..."
+  print -u2 "See the comment at the top of $self for the order to run them in."
+  exit 2
+}
+
+# lines CMD... : non-empty output lines of CMD in $reply
+lines() { reply=( ${(f)"$("$@" 2>/dev/null)"} ); reply=( ${reply:#} ) }
+
+is_old() {
+  local e
+  for e in $old_emails; do [[ ${(L)1} == ${(L)e} ]] && return 0; done
+  return 1
+}
+
+need_engine() {
+  if [[ ! -r $engine ]]; then
+    if [[ -n ${GEM_ENGINE-} ]]; then
+      die "gem_engine.py not found at $engine (from GEM_ENGINE)"
+    fi
+    die "gem_engine.py not found; looked in: ${(j:, :)${(@)engine_places:a}} (set GEM_ENGINE)"
+  fi
+  $python -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null ||
+    die "python3 (3.8 or newer) not found (try: nix-shell -p git-filter-repo python3, or set GEM_PYTHON)"
+}
+
+run_engine() { PYTHONDONTWRITEBYTECODE=1 $python $engine "$@" }
+
+# one tab-separated line per rule, for gem_engine.py
+rule() {
+  local f
+  for f in "$@"; do
+    [[ $f == *[$'\t\n\r']* ]] && die "settings can't contain tabs or line breaks: ${(qqqq)f}"
+  done
+  print -r -- "$1"$'\t'"$2"$'\t'"$3"
+}
+
+write_rules() {
+  local e from to
+  {
+    rule set replace_in_files $replace_in_files
+    rule set replace_in_paths $replace_in_paths
+    rule set binary_mentions $binary_mentions
+    rule set new_name "$new_name"
+    rule set new_email "$new_email"
+    for e in $old_emails; do rule email $e $new_email; done
+    for e in $old_names; do
+      from=${e%%==>*} to=$new_name
+      [[ $e == *'==>'* ]] && to=${e#*==>}
+      [[ -n $from && -n $to ]] || die "old_names: '$e' needs new_name, or write it as 'old name==>new name'"
+      rule name $from $to
+    done
+    for e in $extra_replacements; do
+      [[ $e == ?*'==>'* ]] || die "extra_replacements: '$e' is not 'old text==>new text'"
+      rule text ${e%%==>*} "${e#*==>}"
+    done
+  } >| $rules || die "could not write $rules"
+}
+
+load_config() {
+  local cfg=$WORK/config.zsh
+  [[ -r $cfg ]] || die "no settings at $cfg — run: $prog init"
+  source $cfg
+  (( $#old_emails + $#old_names )) || die "set old_emails or old_names in $cfg"
+  (( ! $#old_emails )) || [[ -n $new_email ]] || die "set new_email in $cfg"
+  [[ -n $new_email ]] && is_old $new_email && die "new_email is listed in old_emails"
+  need_engine
+  rules=$WORK/rules-$host.tsv
+  write_rules
+  run_engine check $rules || die "fix the settings in $cfg"
+}
+
+# measure REPO : count what the settings still find in REPO, across all refs,
+# worktrees and stashes → $m_total, $m_detail (what they are), $m_notes.
+# Stops the script if it can't tell, so a failure never looks like "none".
+measure() {
+  local out
+  out=$(run_engine count $rules $1) || die "could not search ${(D)1}"
+  m_notes=( "${(@f)out}" )
+  m_total=$m_notes[1] m_detail=$m_notes[2]
+  shift 2 m_notes
+  [[ $m_total == <-> ]] || die "could not search ${(D)1}"
+}
+notes() { local l; for l in $m_notes; do step "note: $l"; done }
+
+# filter DIR [--force] : rewrite DIR's history by the rules
+filter() {
+  local dir=$1 load
+  shift
+  load='import os, sys
+d = os.environ["GEM_ENGINE_DIR"]
+if d not in sys.path: sys.path.insert(0, d)
+import gem_engine
+'
+  ( cd -- $dir &&
+    GEM_ENGINE_DIR=${engine:h} GEM_RULES=$rules PYTHONDONTWRITEBYTECODE=1 \
+      git filter-repo --quiet "$@" \
+        --commit-callback "${load}gem_engine.on_commit(commit)" \
+        --tag-callback "${load}gem_engine.on_tag(tag)" \
+        --blob-callback "${load}gem_engine.on_blob(blob)" \
+        --filename-callback "${load}return gem_engine.on_filename(filename)" )
+}
+
+# restore_stashes REPO MAP DIR : bring DIR's stash patches back into REPO,
+# after changing them the same way as the history they apply to
+restore_stashes() {
+  local fixed=$3.rewritten
+  rm -rf -- $fixed
+  run_engine patches $rules $3 $fixed &&
+    ( cd -- $1 && zsh -- $stash_script restore -m $2 $fixed )
+}
+
+need_filter_repo() {
+  git filter-repo --version >/dev/null 2>&1 ||
+    die "git-filter-repo not found (try: nix-shell -p git-filter-repo)"
+}
+
+need_stash_script() {
+  [[ -r $stash_script ]] ||
+    die "stash script not found at $stash_script (set GEM_STASH_SCRIPT)"
+}
+
+check_identity() {
+  local who
+  if [[ -n $new_name ]] && (( $#old_names )); then
+    who=$(git config --global user.name)
+    [[ $who == $new_name ]] || warn "global user.name ('$who') is not new_name from the settings ('$new_name')"
+  fi
+  who=$(git config --global user.email)
+  [[ -n $who ]] || die "no global user.email — first run: git config --global user.email '$new_email'"
+  is_old $who && die "global user.email is still the old address — first run: git config --global user.email '$new_email'"
+  [[ -z $new_email || ${(L)who} == ${(L)new_email} ]] ||
+    warn "global user.email ($who) is not new_email from the settings ($new_email)"
+}
+
+stash_count() { lines git -C $1 stash list; print -r -- $#reply }
+
+is_dirty() { [[ -n $(git -C $1 status --porcelain --untracked-files=no 2>/dev/null) ]] }
+
+# worktrees R : R's linked worktrees (made with 'git worktree add'; not R
+# itself) in $reply, each "path|branch|sha" — branch is empty when detached.
+worktrees() {
+  local line wt="" br="" sha="" prunable=0 n=0
+  local -a out
+  { git -C $1 worktree list --porcelain 2>/dev/null; print } | while IFS= read -r line; do
+    case $line in
+      ('worktree '*) wt=${line#worktree } ;;
+      ('HEAD '*)     sha=${line#HEAD } ;;
+      ('branch '*)   br=${line#branch refs/heads/} ;;
+      (prunable*)    prunable=1 ;;
+      ('')
+        if [[ -n $wt ]] && (( ++n > 1 )); then
+          if (( prunable )); then
+            warn "worktree $wt no longer exists (clean up with: git -C ${(q-)1} worktree prune)"
+          else
+            out+=("$wt|$br|$sha")
+          fi
+        fi
+        wt="" br="" sha="" prunable=0 ;;
+    esac
+  done
+  reply=( $out )
+}
+
+# dirty_trees R : R and those of its linked worktrees with uncommitted changes → $reply
+dirty_trees() {
+  local rec
+  local -a d
+  is_dirty $1 && d+=($1)
+  worktrees $1
+  for rec in $reply; do is_dirty ${rec%%|*} && d+=(${rec%%|*}); done
+  reply=( $d )
+}
+
+# load_map FILE : read a filter-repo commit-map into $cmap
+load_map() {
+  local o nw
+  cmap=()
+  while read -r o nw; do
+    [[ -z $o || $o == old ]] && continue
+    cmap[$o]=$nw
+  done < $1
+}
+# mapped SHA : print the rewritten commit for SHA (fails if not in the map)
+mapped() { local v=${cmap[$1]-}; [[ -n $v && $v != 0## ]] && print -r -- $v }
+
+# git@github.com:me/repo.git, https://github.com/me/repo → me__repo
+url_key() {
+  local u=${1%/}
+  u=${u%.git}
+  local -a parts
+  parts=( ${(s:/:)${u//:/\/}} )
+  (( $#parts >= 2 )) || { err "can't make a name from URL '$1'"; return 1 }
+  print -r -- "${parts[-2]}__${parts[-1]}"
+}
+
+path_hash() { local h; h=$(print -rn -- $1 | git hash-object --stdin); print -r -- ${h[1,8]} }
+
+# Per-repo-folder key for state files (same repo may be cloned twice)
+state_key() {
+  local url
+  if url=$(git -C $1 remote get-url origin 2>/dev/null); then
+    print -r -- "$(url_key $url)__$(path_hash $1)"
+  else
+    print -r -- "local__${1:t}__$(path_hash $1)"
+  fi
+}
+
+repo_kind() {
+  lines git -C $1 remote
+  if (( ! $#reply )); then print local
+  elif (( ${reply[(Ie)origin]} )); then print origin
+  else print other
+  fi
+}
+
+find_repos() {
+  (( $# )) || die "give one or more folders to search, e.g. ~/src"
+  local root g r
+  typeset -gaU repos
+  repos=()
+  for root in "$@"; do
+    [[ -d $root ]] || { warn "not a folder: $root"; continue }
+    for g in ${root:A}/**/.git(N/); do
+      r=${g:h}
+      [[ $r == *.pre-email-migrate-* || $r == ${WORK:A}(|/*) ]] && continue
+      repos+=($r)
+    done
+  done
+  repos=( ${(o)repos} )
+  (( $#repos )) || die "no git repos found under: $*"
+}
+
+banner() {
+  (( execute )) && return 0
+  info "DRY RUN — nothing will be changed. Add -x to do it."
+  info ""
+}
+
+# for_each KIND FUNC : run FUNC on every found repo of KIND
+for_each() {
+  local kind=$1 fn=$2 r
+  local -a failed
+  for r in $repos; do
+    [[ $(repo_kind $r) == $kind ]] || continue
+    $fn $r || failed+=($r)
+  done
+  info ""
+  (( execute )) || info "DRY RUN — nothing was changed. Add -x to do it."
+  if (( $#failed )); then
+    print -u2 "${#failed} repo(s) need attention:"
+    for r in $failed; do print -ru2 -- "  ${(D)r}"; done
+    return 1
+  fi
+  return 0
+}
+
+# ----------------------------------------------------------- commands ----
+
+cmd_init() {
+  local cfg=$WORK/config.zsh
+  [[ -e $cfg ]] && die "$cfg already exists"
+  mkdir -p $WORK
+  cat > $cfg <<'EOF'
+# git-email-migrate settings (zsh syntax). Use the same file on every machine.
+
+# Run 'scan' first to see what is in your repos.
+
+# Every address that should disappear from history:
+old_emails=( 'old@example.com' )
+
+# The address to use instead. Your GitHub noreply address is shown at
+# github.com → Settings → Emails (looks like 12345678+username@users.noreply.github.com):
+new_email='12345678+username@users.noreply.github.com'
+
+# Name to put on commits made with an old address, and to use for old_names.
+# Leave empty to keep the names already recorded:
+new_name=''
+
+# Names to replace wherever an address is: authors, committers, taggers,
+# messages, and files if replace_in_files=1. Whole words only, in any mix of
+# capitals. Each becomes new_name, or write 'old name==>new name':
+old_names=( )
+
+# Any other text, also inside longer words, as 'old text==>new text':
+extra_replacements=( )
+
+# 1 = also replace inside every version of every file; 0 = leave files alone:
+replace_in_files=0
+
+# 1 = also rename files and folders whose path contains old text:
+replace_in_paths=0
+
+# With replace_in_files=1, what to do about old text in binary files, or
+# encoded in a PGP key or certificate, where replacing it could break the file:
+#   stop    = don't push the repo; list the files so you can decide
+#   keep    = leave those files as they are
+#   replace = change binary files anyway (keys and certificates still stop it)
+binary_mentions=stop
+EOF
+  info "Wrote $cfg — edit it, then run: $prog selftest"
+}
+
+cmd_scan() {
+  local -a opt_t opt_n opt_c opt_o opt_a args targets
+  local t dir out="" one=0
+  zparseopts -D -E -F -- t+:=opt_t n:=opt_n C:=opt_c o:=opt_o a=opt_a || usage
+  [[ ${1-} == -- ]] && shift
+  (( $# )) || usage
+  need_engine
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/gem.XXXXXX") || die "mktemp failed"
+  if [[ -r $WORK/config.zsh ]]; then
+    load_config
+  else
+    warn "no settings yet, so this treats your git user.name and user.email as yours"
+    rules=$tmp/rules.tsv
+    write_rules
+  fi
+  args=( $opt_n $opt_c $opt_a )
+  for t in ${opt_t:#-t}; do args+=("--term=$t"); done
+  (( $#opt_o )) && out=${opt_o[2]:A}
+  # Folders become the repos inside them; anything that isn't a folder is a URL
+  for t in "$@"; do
+    if [[ -d $t ]] && git -C $t rev-parse --git-dir >/dev/null 2>&1; then targets+=(${t:A})
+    elif [[ -d $t ]]; then find_repos $t; targets+=( $repos )
+    elif [[ $t == *:* ]]; then targets+=($t)
+    else rm -rf -- $tmp; die "not a folder or URL: $t"
+    fi
+  done
+  {
+    for t in ${(u)targets}; do
+      dir=$t
+      if [[ ! -d $t ]]; then
+        dir=$tmp/$(url_key $t).git
+        git clone -q --mirror -- $t $dir || { err "clone failed: $t"; one=1; continue }
+      fi
+      run_engine scan $rules $args "--label=${(D)t}" $dir || { err "scan failed: ${(D)t}"; one=1 }
+    done
+  } > ${out:-/dev/stdout}
+  rm -rf -- $tmp
+  [[ -n $out ]] && info "Report written to ${(D)out}"
+  return $one
+}
+
+cmd_inventory() {
+  load_config
+  find_repos "$@"
+  local r kind n s u d w mail who b sha rsha
+  local -a urls others overrides dirty_local dirty_wts
+  printf '%-6s %5s %8s %5s %5s %5s  %s\n' TYPE STASH UNPUSHED WTREE DIRTY OLD PATH
+  for r in $repos; do
+    kind=$(repo_kind $r)
+    measure $r; n=$m_total
+    s=$(stash_count $r)
+    u=-
+    if [[ $kind == origin ]]; then
+      urls+=( "$(git -C $r remote get-url origin)" )
+      u=0
+      for b sha in $(git -C $r for-each-ref --format='%(refname:strip=2) %(objectname)' refs/heads); do
+        rsha=$(git -C $r rev-parse -q --verify "refs/remotes/origin/$b" 2>/dev/null)
+        [[ $sha == $rsha ]] || (( u++ ))
+      done
+    fi
+    worktrees $r
+    w=$#reply
+    dirty_trees $r
+    d=no; (( $#reply )) && d=yes
+    dirty_wts+=( ${reply:#$r} )
+    [[ $kind == other ]] && others+=($r)
+    [[ $kind == local && $d == yes && $n != 0 ]] && dirty_local+=($r)
+    mail=$(git -C $r config --local user.email)
+    [[ -n $mail ]] && is_old $mail && overrides+=($r)
+    printf '%-6s %5s %8s %5s %5s %5s  %s\n' $kind $s $u $w $d $n ${(D)r}
+  done
+  mkdir -p $WORK
+  print -rl -- ${(u)urls} >| $WORK/urls-$host.txt
+  info ""
+  info "GitHub repo URLs written to $WORK/urls-$host.txt (combine these from all machines for 'rewrite -f')."
+  who=$(git config --global user.email)
+  if [[ -z $who ]] || is_old $who; then
+    warn "global user.email is '${who:-unset}' — set it to $new_email before 'reclone'"
+  fi
+  for r in $overrides; do warn "${(D)r} sets the old address in its own config: git -C ${(q-)r} config --unset user.email"; done
+  for r in $others; do warn "${(D)r} has remotes but none named origin — not handled; skipped"; done
+  for r in $dirty_wts; do warn "worktree ${(D)r} has uncommitted changes — stash them (git -C ${(q-)r} stash -u); stashes are carried over"; done
+  for r in $dirty_local; do warn "${(D)r} (local-only) has uncommitted changes — stash them before 'rewrite-local'"; done
+  return 0
+}
+
+prepare_one() {
+  local r=$1 skey st n b sha rsha l head bk rec wt
+  local -a recs refspecs wts
+  skey=$(state_key $r)
+  st=$WORK/state/$host
+  bk=$WORK/backups/$host/$skey-$stamp.tar.gz
+  info "• ${(D)r}"
+  measure $r; n=$m_total
+  if (( n == 0 )); then step "nothing old found — nothing to do"; return 0; fi
+  dirty_trees $r
+  for wt in $reply; do
+    warn "uncommitted changes in ${(D)wt} — stash them (git -C ${(q-)wt} stash -u) before 'reclone'; stashes are carried over"
+  done
+  if (( execute )); then
+    git -C $r fetch -q origin || { err "fetch from origin failed"; return 1 }
+  else
+    step "(dry run uses the last fetch; -x fetches first)"
+  fi
+  for b sha in $(git -C $r for-each-ref --format='%(refname:strip=2) %(objectname)' refs/heads); do
+    rsha=$(git -C $r rev-parse -q --verify "refs/remotes/origin/$b" 2>/dev/null)
+    if [[ $sha == $rsha ]]; then
+      recs+=("$b $sha synced")
+    else
+      recs+=("$b $sha wip")
+      refspecs+=("refs/heads/${b}:refs/heads/wip/$host/$b")
+    fi
+  done
+  step "back up → ${(D)bk}"
+  for l in $recs; do
+    if [[ $l == *' wip' ]]; then step "branch ${l%% *}: push as wip/$host/${l%% *}"
+    else step "branch ${l%% *}: same as origin"; fi
+  done
+  # A detached checkout may be on a commit no branch contains: push it too,
+  # so the rewrite (and its commit map) includes it.
+  head=$(git -C $r symbolic-ref -q --short HEAD)
+  if [[ -z $head ]] && sha=$(git -C $r rev-parse -q --verify HEAD); then
+    head="detached $sha"
+    refspecs+=("${sha}:refs/heads/wip/$host/detached-$(path_hash $r)")
+    step "checkout: detached — push as wip/$host/detached-$(path_hash $r)"
+  fi
+  worktrees $r
+  wts=( $reply )
+  for rec in $wts; do
+    wt=${rec%%|*} b=${${rec#*|}%%|*} sha=${rec##*|}
+    if [[ -n $b ]]; then
+      step "worktree ${(D)wt}: branch $b"
+    else
+      refspecs+=("${sha}:refs/heads/wip/$host/detached-$(path_hash $wt)")
+      step "worktree ${(D)wt}: detached — push as wip/$host/detached-$(path_hash $wt)"
+    fi
+  done
+  (( execute )) || return 0
+
+  mkdir -p $st ${bk:h}
+  tar -czf $bk -C ${r:h} ${r:t} || { err "backup failed"; return 1 }
+  if (( $#refspecs )); then
+    git -C $r push -q --force origin $refspecs || { err "pushing wip branches failed"; return 1 }
+  fi
+  print -rl -- $recs >| $st/$skey.branches
+  print -r -- "$head" >| $st/$skey.head
+  rm -f -- $st/$skey.recloned
+  return 0
+}
+
+cmd_prepare() {
+  load_config
+  find_repos "$@"
+  banner
+  for_each origin prepare_one
+}
+
+rewrite_one() {
+  local url=$1 key dir before after
+  local -a files
+  key=$(url_key $url) || return 1
+  info "• $url"
+  if (( execute )); then
+    dir=$WORK/mirrors/$key.git
+    [[ -e $dir ]] && { err "$dir exists (already rewritten?) — remove it to redo this repo"; return 1 }
+  else
+    dir=$tmp/$key.git
+  fi
+  mkdir -p ${dir:h}
+  git clone -q --mirror -- $url $dir || { err "clone failed"; return 1 }
+  measure $dir; before=$m_total
+  if (( before == 0 )); then
+    notes
+    step "nothing old found — nothing to do"
+    rm -rf -- $dir
+    return 0
+  fi
+  step "found: $m_detail"
+  filter $dir || { err "filter-repo failed"; return 1 }
+  measure $dir; after=$m_total
+  step "mentions: $before → $after"
+  notes
+  if (( after )); then
+    err "still there after the rewrite: $m_detail. Not pushing (see 'binary_mentions' in the settings$( (( execute )) && print -r -- "; inspect $dir"))"
+    return 1
+  fi
+  if (( ! execute )); then
+    step "would force-push all branches and tags to origin"
+    rm -rf -- $dir
+    return 0
+  fi
+  git -C $dir remote add origin $url 2>/dev/null || git -C $dir remote set-url origin $url
+  git -C $dir push -q --force --all origin ||
+    { err "push failed (branch protection rules on GitHub can block force-pushes)"; return 1 }
+  git -C $dir push -q --force --tags origin || { err "pushing tags failed"; return 1 }
+  mkdir -p $WORK/maps
+  cp -- $dir/filter-repo/commit-map $WORK/maps/$key.commit-map || { err "could not save commit map"; return 1 }
+  step "pushed; commit map → ${(D)WORK}/maps/$key.commit-map"
+  return 0
+}
+
+cmd_rewrite() {
+  local -a urls failed
+  local f u
+  for f in $url_files; do
+    [[ -r $f ]] || die "can't read $f"
+    lines cat -- $f
+    urls+=( ${reply:#\#*} )
+  done
+  urls+=( "$@" )
+  urls=( ${(u)urls} )
+  (( $#urls )) || usage
+  load_config
+  need_filter_repo
+  (( execute )) || { tmp=$(mktemp -d "${TMPDIR:-/tmp}/gem.XXXXXX") || die "mktemp failed" }
+  banner
+  for u in $urls; do rewrite_one $u || failed+=($u); done
+  [[ -n $tmp ]] && rm -rf -- $tmp
+  info ""
+  if (( execute )); then
+    info "Next: copy ${(D)WORK}/maps/ to every other machine, set your global user.email, then run 'reclone'."
+  else
+    info "DRY RUN — nothing was pushed. Add -x to do it."
+  fi
+  if (( $#failed )); then
+    print -u2 "${#failed} repo(s) need attention:"
+    for u in $failed; do print -ru2 -- "  $u"; done
+    return 1
+  fi
+  return 0
+}
+
+reclone_one() {
+  local r=$1 url key skey st map n line b sha state src head def old stashdir who cur_b cur_sha bad=0
+  local rec wt dst src_dir nsha
+  local -A recorded skip_wt
+  local -a manifest missing leftovers hooks extra_remotes wts moved repair_paths lo_dirs
+  info "• ${(D)r}"
+  url=$(git -C $r remote get-url origin) || return 1
+  key=$(url_key $url) || return 1
+  skey=$(state_key $r)
+  st=$WORK/state/$host
+  map=$WORK/maps/$key.commit-map
+  if [[ -e $st/$skey.recloned ]]; then step "already recloned — skipping"; return 0; fi
+  if [[ ! -r $st/$skey.branches ]]; then
+    measure $r
+    if (( m_total == 0 )); then step "nothing old found — nothing to do"; return 0; fi
+    err "no branch record — run 'prepare' here before 'rewrite'"
+    return 1
+  fi
+  [[ -r $map ]] || { err "no commit map at ${(D)map} (rewrite not done, or maps not copied here)"; return 1 }
+  dirty_trees $r
+  if (( $#reply )); then
+    for wt in $reply; do
+      err "uncommitted changes in ${(D)wt} — stash them (git -C ${(q-)wt} stash -u) and re-run; stashes are carried over"
+    done
+    return 1
+  fi
+
+  # Branches must be exactly as 'prepare' recorded them
+  lines cat -- $st/$skey.branches
+  manifest=( $reply )
+  for line in $manifest; do recorded[${line%% *}]=$line; done
+  for cur_b cur_sha in $(git -C $r for-each-ref --format='%(refname:strip=2) %(objectname)' refs/heads); do
+    line=${recorded[$cur_b]-}
+    if [[ -z $line ]]; then
+      err "branch '$cur_b' was created after 'prepare'. Turn its work into a stash (switch to it, 'git reset --soft <its base>', 'git stash -u'), delete it, and re-run."
+      bad=1
+    else
+      sha=${${line#* }%% *}
+      if [[ $cur_sha != $sha ]]; then
+        err "branch '$cur_b' moved after 'prepare'. To carry the new work over as a stash: git -C ${(q-)r} switch $cur_b && git -C ${(q-)r} reset --soft $sha && git -C ${(q-)r} stash push -u -m '$cur_b: work after prepare' — then re-run."
+        bad=1
+      fi
+    fi
+  done
+
+  # Detached checkouts (main folder and worktrees) must be on rewritten commits
+  load_map $map
+  head=$(<$st/$skey.head)
+  if [[ $head == 'detached '* ]]; then
+    sha=${head#detached }
+    if [[ $(git -C $r rev-parse -q --verify HEAD) != $sha ]] || ! mapped $sha >/dev/null; then
+      err "the detached checkout moved after 'prepare' — go back to it (git -C ${(q-)r} checkout --detach $sha) or switch to a branch, and re-run"
+      bad=1
+    fi
+  fi
+  worktrees $r
+  wts=( $reply )
+  for rec in $wts; do
+    wt=${rec%%|*} b=${${rec#*|}%%|*} sha=${rec##*|}
+    if [[ -z $b ]] && ! mapped $sha >/dev/null; then
+      err "worktree ${(D)wt} is on commit ${sha[1,12]}, which the rewrite didn't include (moved after 'prepare'?). Check out the commit it had then, or a branch, and re-run."
+      bad=1
+    fi
+  done
+  (( bad )) && return 1
+
+  n=$(stash_count $r)
+  old=$r.pre-email-migrate-$stamp
+  stashdir=$WORK/stashes/$host/$skey
+  step "move to ${(D)old}, fresh clone from origin"
+  for line in $manifest; do
+    if [[ $line == *' wip' ]]; then step "branch ${line%% *}: from wip/$host/${line%% *}"
+    else step "branch ${line%% *}: from origin"; fi
+  done
+  if [[ $head == 'detached '* ]]; then step "check out the rewritten commit (detached)"
+  else step "check out ${head:-the default branch}"; fi
+  for rec in $wts; do
+    wt=${rec%%|*} b=${${rec#*|}%%|*}
+    if [[ $wt == $r/* ]]; then step "worktree ${(D)wt}: recreate on ${b:-its rewritten commit}"
+    else step "worktree ${(D)wt}: move to ${(D)wt}.pre-email-migrate-$stamp, recreate on ${b:-its rewritten commit}"; fi
+  done
+  (( n )) && step "carry over $n stash(es) via ${(D)stashdir}"
+  (( execute )) || return 0
+
+  if (( n )); then
+    [[ -e $stashdir ]] && { err "${(D)stashdir} exists from an earlier attempt — move it away and re-run"; return 1 }
+    ( cd -- $r && zsh -- $stash_script backup -u -o $stashdir ) || { err "stash backup failed"; return 1 }
+  fi
+
+  # Move the repo and its worktrees aside, and reconnect them to each other
+  # so the old copies stay a working repo.
+  mv -- $r $old || { err "could not move the repo aside"; return 1 }
+  for rec in $wts; do
+    wt=${rec%%|*}
+    if [[ $wt == $r/* ]]; then
+      repair_paths+=($old/${wt#$r/})
+    else
+      dst=$wt.pre-email-migrate-$stamp
+      if mv -- $wt $dst; then
+        moved+=("$wt|$dst"); repair_paths+=($dst)
+      else
+        warn "could not move worktree ${(D)wt} aside; it won't be recreated"
+        skip_wt[$wt]=1
+      fi
+    fi
+  done
+  if (( $#repair_paths )); then
+    git -C $old worktree repair $repair_paths >/dev/null 2>&1 ||
+      warn "could not reconnect the old worktrees to ${(D)old}"
+  fi
+
+  if ! git clone -q -- $url $r; then
+    err "clone failed; putting the old repo and worktrees back"
+    rm -rf -- $r; mv -- $old $r
+    for rec in $moved; do mv -- ${rec#*|} ${rec%%|*}; done
+    (( $#wts )) && git -C $r worktree repair ${wts%%|*} >/dev/null 2>&1
+    return 1
+  fi
+  [[ -f $old/.git/info/exclude ]] && cp -- $old/.git/info/exclude $r/.git/info/exclude
+
+  def=$(git -C $r symbolic-ref -q --short HEAD)
+  git -C $r checkout -q --detach 2>/dev/null
+  for line in $manifest; do
+    b=${line%% *} state=${line##* }
+    src=refs/remotes/origin/$b
+    [[ $state == wip ]] && src=refs/remotes/origin/wip/$host/$b
+    if git -C $r rev-parse -q --verify $src >/dev/null; then
+      git -C $r branch -q -f --no-track $b $src
+      if git -C $r rev-parse -q --verify refs/remotes/origin/$b >/dev/null; then
+        git -C $r branch -q --set-upstream-to=origin/$b $b
+      fi
+    else
+      missing+=($b)
+    fi
+  done
+  if [[ $head == 'detached '* ]]; then
+    git -C $r checkout -q --detach $(mapped ${head#detached })
+  elif [[ -n $head ]] && git -C $r rev-parse -q --verify refs/heads/$head >/dev/null; then
+    git -C $r checkout -q $head
+  elif [[ -n $def ]]; then
+    git -C $r checkout -q $def
+  fi
+  for b in $missing; do warn "branch '$b' not found on origin after rewrite — it's still in ${(D)old}"; done
+
+  for rec in $wts; do
+    wt=${rec%%|*} b=${${rec#*|}%%|*} sha=${rec##*|}
+    (( ${+skip_wt[$wt]} )) && continue
+    mkdir -p -- ${wt:h}
+    if [[ -n $b ]]; then
+      if git -C $r rev-parse -q --verify refs/heads/$b >/dev/null; then
+        git -C $r worktree add -q $wt $b || warn "could not recreate worktree ${(D)wt}"
+      else
+        warn "branch '$b' wasn't restored, so worktree ${(D)wt} wasn't recreated"
+      fi
+    else
+      nsha=$(mapped $sha)
+      git -C $r worktree add -q --detach $wt $nsha || warn "could not recreate worktree ${(D)wt}"
+    fi
+  done
+
+  if (( n )); then
+    who=$(git -C $r config user.email)
+    if [[ -z $who ]] || is_old $who; then
+      warn "identity here is '${who:-unset}', so stashes were NOT restored. Fix it, then: (cd ${(q-)r} && zsh ${(q-)stash_script} restore -m ${(q-)map} ${(q-)stashdir}.rewritten)"
+      run_engine patches $rules $stashdir $stashdir.rewritten
+    else
+      restore_stashes $r $map $stashdir ||
+        warn "some stashes didn't restore; their patches are in ${(D)stashdir}"
+    fi
+  fi
+
+  touch -- $st/$skey.recloned
+  lo_dirs=( $old $repair_paths )
+  for src_dir in $lo_dirs; do
+    lines git -C $src_dir status --porcelain --ignored --untracked-files=normal
+    for line in ${(M)reply:#(\?\?|!!) *}; do leftovers+=("$src_dir/${line#?? }"); done
+  done
+  if (( $#leftovers )); then
+    print -rl -- $leftovers >| $st/$skey.leftovers
+    step "${#leftovers} untracked/ignored item(s) only in the old folders (e.g. .env) — list in ${(D)st}/$skey.leftovers; copy back what you need"
+  fi
+  hooks=( $old/.git/hooks/*~*.sample(N.) )
+  (( $#hooks )) && step "custom hooks in the old folder: ${(j:, :)${hooks:t}}"
+  lines git -C $old remote
+  extra_remotes=( ${reply:#origin} )
+  (( $#extra_remotes )) && step "other remotes in the old folder to re-add if needed: ${(j:, :)extra_remotes}"
+  step "done; old folder kept at ${(D)old}"
+  for rec in $moved; do step "old worktree kept at ${(D)${rec#*|}}"; done
+  return 0
+}
+
+cmd_reclone() {
+  load_config
+  need_stash_script
+  check_identity
+  find_repos "$@"
+  banner
+  for_each origin reclone_one
+}
+
+rewrite_local_one() {
+  local r=$1 skey n before after stashdir map bk who rec wt b sha cur nsha mhead msha tb
+  local -a wts tmpbranches
+  info "• ${(D)r}"
+  skey=$(state_key $r)
+  measure $r; before=$m_total
+  if (( before == 0 )); then step "nothing old found — nothing to do"; return 0; fi
+  dirty_trees $r
+  if (( $#reply )); then
+    for wt in $reply; do
+      err "uncommitted changes in ${(D)wt} — stash them (git -C ${(q-)wt} stash -u) and re-run; stashes are carried over"
+    done
+    return 1
+  fi
+  n=$(stash_count $r)
+  bk=$WORK/backups/$host/$skey-$stamp.tar.gz
+  stashdir=$WORK/stashes/$host/$skey
+  map=$WORK/maps/$skey.commit-map
+  mhead=$(git -C $r symbolic-ref -q HEAD)
+  msha=$(git -C $r rev-parse -q --verify HEAD)
+  worktrees $r
+  wts=( $reply )
+  step "found: $m_detail; $n stash(es)"
+  step "back up → ${(D)bk}, rewrite in place"
+  for rec in $wts; do
+    wt=${rec%%|*} b=${${rec#*|}%%|*}
+    step "worktree ${(D)wt}: back up, then update to ${b:-its rewritten commit}"
+  done
+  (( execute )) || return 0
+
+  who=$(git -C $r config user.email)
+  if [[ -z $who ]] || is_old $who; then
+    err "identity in this repo is '${who:-unset}' — check 'git -C ${(q-)r} config --show-origin user.email' and fix it first"
+    return 1
+  fi
+  mkdir -p ${bk:h} ${map:h}
+  tar -czf $bk -C ${r:h} ${r:t} || { err "backup failed"; return 1 }
+  for rec in $wts; do
+    wt=${rec%%|*}
+    [[ $wt == $r/* ]] && continue
+    tar -czf ${bk%.tar.gz}-worktree-${wt:t}.tar.gz -C ${wt:h} ${wt:t} || { err "backup of worktree ${(D)wt} failed"; return 1 }
+  done
+  if (( n )); then
+    [[ -e $stashdir ]] && { err "${(D)stashdir} exists from an earlier attempt — move it away and re-run"; return 1 }
+    ( cd -- $r && zsh -- $stash_script backup -u -o $stashdir ) || { err "stash backup failed"; return 1 }
+    git -C $r stash clear
+  fi
+
+  # Give detached checkouts a temporary branch so the rewrite includes them
+  # and we can read back where they went.
+  if [[ -z $mhead && -n $msha ]]; then
+    git -C $r branch -q -f gem-detached-main $msha && tmpbranches+=(gem-detached-main)
+  fi
+  for rec in $wts; do
+    wt=${rec%%|*} b=${${rec#*|}%%|*} sha=${rec##*|}
+    [[ -n $b ]] && continue
+    tb=gem-detached-$(path_hash $wt)
+    git -C $r branch -q -f $tb $sha && tmpbranches+=($tb)
+  done
+
+  if ! filter $r --force; then
+    err "filter-repo failed; your backup is ${(D)bk}"
+    (( n )) && err "stashes were cleared before the rewrite; their patches are in ${(D)stashdir}"
+    return 1
+  fi
+  cp -- $r/.git/filter-repo/commit-map $map || warn "could not save commit map"
+
+  # Move detached checkouts to their rewritten commits; refresh worktrees on
+  # branches (their branch moved under them; they had no uncommitted changes).
+  if [[ -z $mhead && -n $msha ]]; then
+    nsha=$(git -C $r rev-parse -q --verify refs/heads/gem-detached-main)
+    [[ -n $nsha ]] && git -C $r checkout -q --detach $nsha
+  fi
+  for rec in $wts; do
+    wt=${rec%%|*} b=${${rec#*|}%%|*}
+    if [[ -n $b ]]; then
+      git -C $wt reset -q --hard || warn "could not refresh worktree ${(D)wt}"
+    else
+      nsha=$(git -C $r rev-parse -q --verify refs/heads/gem-detached-$(path_hash $wt))
+      if [[ -n $nsha ]]; then
+        git -C $wt checkout -q --detach $nsha || warn "could not move worktree ${(D)wt} to its rewritten commit"
+      else
+        warn "worktree ${(D)wt}: rewritten commit not found"
+      fi
+    fi
+  done
+  for tb in $tmpbranches; do git -C $r branch -q -D $tb 2>/dev/null; done
+
+  if (( n )); then
+    restore_stashes $r $map $stashdir ||
+      warn "some stashes didn't restore; their patches are in ${(D)stashdir}"
+  fi
+  measure $r; after=$m_total
+  step "mentions: $before → $after"
+  notes
+  (( after == 0 )) || { err "still there: $m_detail"; return 1 }
+  return 0
+}
+
+cmd_rewrite_local() {
+  load_config
+  need_filter_repo
+  need_stash_script
+  check_identity
+  find_repos "$@"
+  banner
+  for_each local rewrite_local_one
+}
+
+cmd_verify() {
+  load_config
+  find_repos "$@"
+  local r n who found=0
+  for r in $repos; do
+    measure $r; n=$m_total
+    if (( n )); then
+      printf 'FOUND %5d  %s\n' $n ${(D)r}
+      step $m_detail
+      found=1
+    else
+      printf 'ok           %s\n' ${(D)r}
+    fi
+    notes
+  done
+  who=$(git config --global user.email)
+  if [[ -z $who ]] || is_old $who; then
+    warn "global user.email is '${who:-unset}'"
+    found=1
+  fi
+  info ""
+  if (( found )); then info "Old text still present (see above)."; return 1; fi
+  info "Nothing old found."
+  return 0
+}
+
+cleanup_one() {
+  local r=$1 skey
+  local -a refs
+  info "• ${(D)r}"
+  skey=$(state_key $r)
+  if [[ ! -e $WORK/state/$host/$skey.recloned ]]; then step "not recloned on this machine — skipping"; return 0; fi
+  lines git -C $r ls-remote --refs origin "refs/heads/wip/$host/*"
+  refs=( ${reply#*$'\t'} )
+  if (( ! $#refs )); then step "no wip/$host branches on origin"; return 0; fi
+  step "delete on origin: ${(j:, :)${refs#refs/heads/}}"
+  (( execute )) || return 0
+  git -C $r push -q origin --delete $refs || { err "delete failed"; return 1 }
+  git -C $r fetch -q --prune origin
+  return 0
+}
+
+cmd_cleanup() {
+  load_config
+  find_repos "$@"
+  banner
+  for_each origin cleanup_one
+}
+
+# ----------------------------------------------------------- selftest ----
+
+cmd_selftest() {
+  need_filter_repo
+  need_stash_script
+  need_engine
+  local T rc
+  T=$(mktemp -d "${TMPDIR:-/tmp}/gem-selftest.XXXXXX") || die "mktemp failed"
+  info "Self-test in $T"
+  (
+    t() { "$@" || { print -ru2 -- "SELFTEST FAILED at: $*"; exit 1 } }
+    check() { [[ $1 == $2 ]] || { print -ru2 -- "SELFTEST FAILED: $3 (got '$1', expected '$2')"; exit 1 } }
+    export GIT_CONFIG_GLOBAL=$T/gitconfig GIT_CONFIG_NOSYSTEM=1 GEM_WORK=$T/work
+    export GEM_STASH_SCRIPT=$stash_script
+    git config --global user.name 'Old Name'
+    git config --global user.email old@example.com
+    git config --global init.defaultBranch main
+    git config --global advice.detachedHead false
+    mkdir -p $T/remote/me $T/m1 $GEM_WORK
+    local url=file://$T/remote/me/proj.git
+    t git init -q --bare $T/remote/me/proj.git
+
+    # A GitHub-like repo with pushed history, an annotated tag, a trailer,
+    # an unpushed branch, an unpushed commit on main and two stashes.
+    t git clone -q $url $T/m1/proj 2>/dev/null
+    cd $T/m1/proj
+    print one > a.txt; t git add a.txt; t git commit -qm first
+    print two >> a.txt; t git commit -qam $'second\n\nUses old_key_name\nSigned-off-by: Old Name <old@example.com>'
+    t git tag -a v1 -m 'release v1'
+    printf 'bin\0ary' > b.bin; t git add b.bin; t git commit -qm third
+    t git push -q --tags origin main
+    t git switch -qc feature; print feat > f.txt; t git add f.txt; t git commit -qm 'feature work'
+    t git switch -q main; print local >> a.txt; t git commit -qam 'unpushed on main'
+    # Worktrees: one on an unpushed branch outside the repo folder, one
+    # detached on a commit no branch has, inside the repo folder.
+    t git branch side main~1
+    t git worktree add -q $T/wt/proj-side side
+    print side > $T/wt/proj-side/s.txt
+    t git -C $T/wt/proj-side add s.txt; t git -C $T/wt/proj-side commit -qm 'side work'
+    print '.wt/' >> .git/info/exclude
+    t git worktree add -q --detach $T/m1/proj/.wt/scratch main
+    print scratch > .wt/scratch/sc.txt
+    t git -C .wt/scratch add sc.txt; t git -C .wt/scratch commit -qm 'detached work'
+    local exp_side=$(git -C $T/wt/proj-side rev-parse 'HEAD^{tree}')
+    local exp_scratch=$(git -C .wt/scratch rev-parse 'HEAD^{tree}')
+    t git switch -q feature; print wip1 >> f.txt; t git stash push -q -m 'feature wip'
+    t git switch -q main; print wip2 >> a.txt; print new > untracked.txt
+    t git stash push -q -u -m 'main wip with untracked'
+    print 'secret=1' > .env
+    local exp_main=$(git rev-parse 'main^{tree}') exp_feature=$(git rev-parse 'feature^{tree}')
+    local exp_s1=$(git rev-parse 'stash@{1}^{tree}') exp_s0a=$(git rev-parse 'stash@{0}:a.txt')
+
+    # A local-only repo with a stash
+    t git init -q $T/m1/notes
+    cd $T/m1/notes
+    print n1 > n.txt; t git add n.txt; t git commit -qm 'note 1'
+    print n2 >> n.txt; t git commit -qm 'note 2' -a
+    t git branch extra
+    t git worktree add -q $T/wt/notes-extra extra
+    t git worktree add -q --detach $T/wt/notes-det HEAD
+    print d > $T/wt/notes-det/d.txt
+    t git -C $T/wt/notes-det add d.txt; t git -C $T/wt/notes-det commit -qm 'detached note'
+    local exp_notes_det=$(git -C $T/wt/notes-det rev-parse 'HEAD^{tree}')
+    print n3 >> n.txt; t git stash push -q -m 'note wip'
+    local exp_notes=$(git rev-parse 'HEAD^{tree}') exp_notes_s=$(git rev-parse 'stash@{0}^{tree}')
+
+    # Names and addresses in every kind of place, and a stash next to them
+    t git init -q --bare $T/remote/me/people.git
+    local purl=file://$T/remote/me/people.git
+    t git clone -q $purl $T/m1/people 2>/dev/null
+    cd $T/m1/people
+    print -l '# notes' 'By OLD NAME <Old@Example.com>, not Old Namesake' 'bold@example.com' > id.txt
+    printf '\xff\xfeO\0l\0d\0 \0N\0a\0m\0e\0\n\0' > utf16.txt
+    printf 'x\0Old Name\0' > data.bin
+    print 'ssh-ed25519 AAAA old@example.com' > old_key_name.pub
+    t git add .; t git commit -qm 'people by Old Name'
+    print 'mail: old@example.com' >> id.txt; t git commit -qam 'more'
+    t git push -q origin main
+    print 'also Old Name' >> id.txt; t git stash push -q -m 'stash by Old Name'
+    cd $T
+
+    cat > $GEM_WORK/config.zsh <<'EOF'
+old_emails=( 'old@example.com' )
+new_email='new@example.net'
+new_name='New Name'
+old_names=( 'Old Name' )
+replace_in_files=1
+replace_in_paths=1
+binary_mentions=keep
+extra_replacements=( 'old_key_name==>the old key' )
+EOF
+    info "--- scan";             t zsh -- $self scan -o $T/scan.txt $T/m1
+    info "--- inventory";        t zsh -- $self inventory $T/m1
+    info "--- prepare (dry)";    t zsh -- $self prepare $T/m1
+    info "--- prepare";          t zsh -- $self prepare -x $T/m1
+    info "--- rewrite (dry)";    t zsh -- $self rewrite $url $purl
+    info "--- rewrite";          t zsh -- $self rewrite -x $url $purl
+    git config --global user.name 'New Name'
+    git config --global user.email new@example.net
+    info "--- reclone (dry)";    t zsh -- $self reclone $T/m1
+    info "--- reclone";          t zsh -- $self reclone -x $T/m1
+    info "--- rewrite-local";    t zsh -- $self rewrite-local -x $T/m1
+    info "--- verify";           t zsh -- $self verify $T/m1
+    info "--- cleanup";          t zsh -- $self cleanup -x $T/m1
+
+    info "--- checking results"
+    cd $T/m1/proj
+    check "$(git rev-parse 'main^{tree}')" $exp_main "main contents"
+    check "$(git rev-parse 'feature^{tree}')" $exp_feature "feature contents"
+    check "$(git symbolic-ref --short HEAD)" main "checked-out branch"
+    check "$(git rev-parse --abbrev-ref 'main@{upstream}')" origin/main "main upstream"
+    check "$(git log -1 --format=%s main)" 'unpushed on main' "unpushed commit kept"
+    check "$(git log --all --format='%ae %ce' | sort -u)" 'new@example.net new@example.net' "all emails rewritten"
+    check "$(git log --all --format='%an' | sort -u)" 'New Name' "names rewritten"
+    check "$(git log --all --format=%B | grep -c 'Signed-off-by: New Name <new@example.net>')" 1 "trailer rewritten"
+    check "$(git log --all --format=%B | grep -c 'Uses the old key')" 1 "extra text rewritten"
+    check "$(git for-each-ref refs/tags --format='%(taggeremail)')" '<new@example.net>' "tagger rewritten"
+    check "$(git stash list | wc -l | tr -d ' ')" 2 "stash count"
+    check "$(git rev-parse 'stash@{1}^{tree}')" $exp_s1 "older stash contents"
+    check "$(git rev-parse 'stash@{1}^1')" "$(git rev-parse feature)" "older stash base mapped"
+    check "$(git rev-parse 'stash@{0}:a.txt')" $exp_s0a "newer stash contents"
+    check "$(git cat-file -t 'stash@{0}:untracked.txt')" blob "untracked file kept in stash"
+    check "$(git rev-parse 'stash@{0}^1')" "$(git rev-parse main)" "newer stash base mapped"
+    check "$(git ls-remote origin 'refs/heads/wip/*' | wc -l | tr -d ' ')" 0 "wip branches removed"
+    check "$(git -C $T/remote/me/proj.git log --all --format=%ae | sort -u)" new@example.net "remote rewritten"
+    check "$(git worktree list | wc -l | tr -d ' ')" 3 "worktrees recreated"
+    check "$(git -C $T/wt/proj-side symbolic-ref --short HEAD)" side "branch worktree on its branch"
+    check "$(git -C $T/wt/proj-side rev-parse 'HEAD^{tree}')" $exp_side "branch worktree contents"
+    check "$(git -C .wt/scratch rev-parse 'HEAD^{tree}')" $exp_scratch "detached worktree contents"
+    check "$(git -C .wt/scratch log -1 --format='%s %ae')" 'detached work new@example.net' "detached worktree commit rewritten"
+    local -a oldside; oldside=( $T/wt/proj-side.pre-email-migrate-*(N/) )
+    check $#oldside 1 "old branch worktree moved aside"
+    check "$(git -C $oldside[1] symbolic-ref --short HEAD)" side "old worktree still connected to the old repo"
+    cd $T/m1/notes
+    check "$(git worktree list | wc -l | tr -d ' ')" 3 "local repo worktrees kept"
+    check "$(git -C $T/wt/notes-det rev-parse 'HEAD^{tree}')" $exp_notes_det "local detached worktree contents"
+    check "$(git -C $T/wt/notes-det log -1 --format=%ae)" new@example.net "local detached worktree rewritten"
+    check "$(git -C $T/wt/notes-extra status --porcelain --untracked-files=no | wc -l | tr -d ' ')" 0 "local branch worktree clean"
+    check "$(git branch --list 'gem-detached-*' | wc -l | tr -d ' ')" 0 "temporary branches removed"
+    check "$(git rev-parse 'HEAD^{tree}')" $exp_notes "local repo contents"
+    check "$(git rev-parse 'stash@{0}^{tree}')" $exp_notes_s "local repo stash"
+    check "$(git log --all --format=%ae | sort -u)" new@example.net "local repo rewritten"
+    cd $T/m1/people
+    check "$(sed -n 2p id.txt)" 'By New Name <new@example.net>, not Old Namesake' "name and address in a file"
+    check "$(sed -n 3p id.txt)" 'bold@example.com' "someone else's similar address kept"
+    check "$(git show HEAD~1:id.txt | wc -l | tr -d ' ')" 3 "older version kept"
+    check "$(tr -d '\0' < utf16.txt | tail -c +3)" 'New Name' "name in a UTF-16 file"
+    check "$(tr '\0' ' ' < data.bin)" 'x Old Name ' "binary file kept"
+    check "$(<'the old key.pub')" 'ssh-ed25519 AAAA new@example.net' "key comment and file name"
+    check "$(git log -1 --format=%s HEAD~1)" 'people by New Name' "name in a message"
+    check "$(git stash list --format=%gs)" 'On main: stash by New Name' "name in a stash message"
+    check "$(git show 'stash@{0}:id.txt' | tail -1)" 'also New Name' "name in stashed changes"
+    check "$(grep -c 'By OLD NAME <Old@Example.com>' $T/scan.txt | sed 's/[1-9].*/found/')" found "scan shows the line"
+    info ""
+    info "SELFTEST PASSED"
+  )
+  rc=$?
+  if (( rc == 0 )); then rm -rf -- $T; else print -u2 "Left the test folder for inspection: $T"; fi
+  return $rc
+}
+
+# --------------------------------------------------------------- main ----
+
+(( $# )) || usage
+cmd=$1; shift
+[[ $cmd == scan ]] && { cmd_scan "$@"; exit }
+typeset -a opt_x opt_f url_files
+zparseopts -D -E -F -- x=opt_x f+:=opt_f || usage
+(( $#opt_x )) && execute=1
+url_files=( ${opt_f:#-f} )
+[[ ${1-} == -- ]] && shift
+
+case $cmd in
+  init)          cmd_init ;;
+  selftest)      cmd_selftest ;;
+  inventory)     cmd_inventory "$@" ;;
+  prepare)       cmd_prepare "$@" ;;
+  rewrite)       cmd_rewrite "$@" ;;
+  reclone)       cmd_reclone "$@" ;;
+  rewrite-local) cmd_rewrite_local "$@" ;;
+  verify)        cmd_verify "$@" ;;
+  cleanup)       cmd_cleanup "$@" ;;
+  -h|--help|help) usage ;;
+  *)             print -u2 "Unknown command: $cmd"; usage ;;
+esac

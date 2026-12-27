@@ -5,3 +5,6 @@
 /.direnv/
 # python bytecode
 __pycache__/
+# Claude Code files that are personal to one checkout
+/CLAUDE.local.md
+/.claude/settings.local.json

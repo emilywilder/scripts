@@ -32,10 +32,4 @@ live in `.claude/rules/` and load only when you work on files they cover:
 
 ## Repo conventions
 
-- Indentation follows `.editorconfig`: 2 spaces for zsh, specs and Nix, 4
-  elsewhere. `.gitattributes` keeps every text file LF.
-- Commits are signed and use gitmoji conventional subjects, such as
-  `feat: ✨ …`, `fix: 🐛 …`, `test: ✅ …` and `refactor: ♻️ …`, with an
-  optional scope as in `feat(nix): ✨ …`.
-- Don't push; the owner publishes to GitHub.
 - No license file. Don't add one.

@@ -70,6 +70,11 @@
 #       it. Remove origin (git -C <repo> remote remove origin) so it's handled
 #       as local-only, or push it to its own repo. But if 'rewrite' has already
 #       run, this is expected until 'reclone': leave origin alone.
+#   <repo>: tag <name> isn't on origin / is different on origin
+#       'prepare' doesn't push tags, so 'reclone' would leave it behind. Push
+#       it, or delete it; if it's different there, rename it first.
+#   <repo>: N refs under refs/<prefix>/ won't survive reclone
+#       Such as an editor's checkpoints. Put any you need on a branch.
 #   <repo>: fetch from origin (<url>) failed
 #       Nothing was compared with origin (UNPUSHED shows ?). 'prepare -x' stops
 #       there for that repo.
@@ -397,6 +402,34 @@ unrelated_msg() {
   print -r -- $msg
 }
 
+# warn_left_behind R : warn about tags and other refs that 'reclone' would lose
+warn_left_behind() {
+  local r=$1 out sha ref p
+  local -A theirs others
+  if out=$(git -C $r ls-remote --refs --tags origin); then
+    for sha ref in ${=out}; do theirs[$ref]=$sha; done
+    for sha ref in $(git -C $r for-each-ref --format='%(objectname) %(refname)' refs/tags); do
+      if [[ -z ${theirs[$ref]-} ]]; then
+        warn "${(D)r}: tag ${ref#refs/tags/} isn't on origin; push it or delete it before prepare"
+      elif [[ ${theirs[$ref]} != $sha ]]; then
+        warn "${(D)r}: tag ${ref#refs/tags/} is different on origin; rename and push it, or delete it, before prepare"
+      fi
+    done
+  else
+    warn "${(D)r}: could not list origin's tags, so local ones weren't checked"
+  fi
+  for ref in $(git -C $r for-each-ref --format='%(refname)'); do
+    [[ $ref == refs/(heads|tags|remotes)/* || $ref == refs/stash ]] && continue
+    p=${ref#refs/}
+    if [[ $p == */* ]]; then p=refs/${p%%/*}/; else p=$ref; fi
+    others[$p]=$(( ${others[$p]:-0} + 1 ))
+  done
+  for p in ${(ko)others}; do
+    if (( others[$p] == 1 )); then warn "${(D)r}: 1 ref under $p won't survive reclone"
+    else warn "${(D)r}: ${others[$p]} refs under $p won't survive reclone"; fi
+  done
+}
+
 find_repos() {
   (( $# )) || die "give one or more folders to search, e.g. ~/src"
   local root g r
@@ -592,7 +625,9 @@ cmd_inventory() {
     warn "${(D)r}: fetch from origin ($(git -C $r remote get-url origin)) failed (see above), so it wasn't compared with origin"
   done
   for r in $fetched; do
-    unrelated $r && warn "$(unrelated_msg $r)"
+    # 'Push the tag' would be wrong advice for a repo with someone else's origin
+    if unrelated $r; then warn "$(unrelated_msg $r)"
+    else warn_left_behind $r; fi
   done
   for r in $overrides; do warn "${(D)r} sets the old address in its own config: git -C ${(q-)r} config --unset user.email"; done
   for r in $others; do warn "${(D)r} has remotes but none named origin — not handled; skipped"; done
@@ -627,6 +662,7 @@ prepare_one() {
     err $attention[$r]
     return 1
   fi
+  warn_left_behind $r
   for b sha in $(git -C $r for-each-ref --format='%(refname:strip=2) %(objectname)' refs/heads); do
     rsha=$(git -C $r rev-parse -q --verify "refs/remotes/origin/$b" 2>/dev/null)
     if [[ $sha == $rsha ]]; then

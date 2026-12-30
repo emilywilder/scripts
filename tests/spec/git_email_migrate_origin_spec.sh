@@ -1,6 +1,6 @@
 # shellcheck shell=sh
 # What 'inventory' and 'prepare' say about a repo and its origin: folders that
-# share one, and history that isn't in it.
+# share one, history that isn't in it, and refs 'reclone' would leave behind.
 
 Describe 'git-email-migrate and origin'
   setup() {
@@ -134,6 +134,41 @@ Describe 'git-email-migrate and origin'
       The output should not include 'back up'
       The error should include 'fetch from origin failed'
       The error should include '1 repo(s) need attention'
+    End
+  End
+
+  Describe 'refs that reclone would lose:'
+    Parameters
+      inventory
+      prepare
+      prepare -x
+    End
+
+    # A tag on a commit no branch has, a tag origin has, a tag that is
+    # different there, and two editor checkpoints
+    lossy_repo() {
+      clone proj.git a && cd "$T/src/a" &&
+        git tag pushed && git tag moved && git push -q origin pushed moved &&
+        git switch -q --detach && commit . 'only in a tag' && git tag -a -m local only-here &&
+        git tag -f moved >/dev/null && git update-ref refs/agents/one HEAD &&
+        git update-ref refs/agents/two HEAD && git switch -q main && cd "$T"
+    }
+
+    It "$* warns about them, and keeps local tags"
+      # Even with git set to prune tags along with branches
+      warnings() {
+        lossy_repo && git config --global fetch.pruneTags true || return 1
+        gem "$@" "$T/src" && git -C "$T/src/a" tag
+      }
+      When run warnings "$@"
+      The status should be success
+      The output should end with 'moved
+only-here
+pushed'
+      The error should include "warning: ~/src/a: tag only-here isn't on origin; push it or delete it before prepare"
+      The error should include 'warning: ~/src/a: tag moved is different on origin'
+      The error should include "warning: ~/src/a: 2 refs under refs/agents/ won't survive reclone"
+      The error should not include 'tag pushed'
     End
   End
 End

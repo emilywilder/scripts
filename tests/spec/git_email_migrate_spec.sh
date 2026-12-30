@@ -202,6 +202,78 @@ Describe 'git-email-migrate'
       The error should be defined
     End
   End
+
+  Describe 'scan -l'
+    # Two authors, a tag, a stash, and an address in a message and in a file
+    people_repo() {
+      git init -q "$T/people" && cd "$T/people" || return 1
+      printf 'one\n' > a.txt && git add a.txt &&
+        git commit -q -m first -m 'Reported-by: Rae <rae@example.com>' &&
+        printf 'write to sam@example.com\n' > b.txt && git add b.txt &&
+        git commit -q --author='Ann Other <Ann@Example.com>' -m second &&
+        git tag -a v1 -m 'release v1' &&
+        printf 'two\n' >> a.txt && git stash push -q || return 1
+      cd "$T"
+    }
+    # Paths under HOME are shown as ~/…; its real path, as TMPDIR can be a symlink
+    scan_l() { HOME=$(cd "$T" && pwd -P) "$BIN/git-email-migrate" scan -l "$@"; }
+    list() { people_repo && scan_l "$@"; }
+    # row LABEL COUNT WHERE NAME ADDRESS
+    row() { printf '%s\t%s\t%s\t%s\t%s\n' "$2" "$3" "$4" "$5" "$1"; }
+    # The stash is two commits: the changes and the index
+    people_rows() {
+      row "$1" 3 author 'Test User' test@example.com
+      row "$1" 1 author 'Ann Other' ann@example.com
+      row "$1" 4 committer 'Test User' test@example.com
+      row "$1" 1 tagger 'Test User' test@example.com
+      row "$1" 1 message '' rae@example.com
+      row "$1" 1 file '' sam@example.com
+    }
+
+    It 'prints a line per identity and nothing else'
+      When run list "$T/people"
+      The status should be success
+      The output should eq "$(people_rows '~/people')"
+      The error should be defined
+    End
+
+    It 'lists every repo in a folder'
+      both() { list "$T" | cut -f 5 | uniq; }
+      When run both
+      The status should be success
+      The output should eq '~/people
+~/repo'
+      The error should be defined
+    End
+
+    It 'labels a URL with the URL'
+      When run list "file://$T/repo"
+      The status should be success
+      The output should eq "$(row "file://$T/repo" 1 author 'Test User' test@example.com
+        row "file://$T/repo" 1 committer 'Test User' test@example.com)"
+      The error should be defined
+    End
+
+    It 'writes only the list to the -o file'
+      to_file() { list -o "$T/list.tsv" "$T/people" >/dev/null && cat "$T/list.tsv"; }
+      When run to_file
+      The status should be success
+      The output should eq "$(people_rows '~/people')"
+      The error should be defined
+    End
+
+    It 'turns a tab in a name into a space'
+      tabbed() {
+        GIT_AUTHOR_NAME="$(printf 'Tab\tName')" GIT_AUTHOR_EMAIL=tab@example.com \
+          git -C "$T/repo" commit -q --allow-empty -m tab &&
+          scan_l "$T/repo"
+      }
+      When run tabbed
+      The status should be success
+      The output should include "$(row '~/repo' 1 author 'Tab Name' tab@example.com)"
+      The error should be defined
+    End
+  End
 End
 
 Describe 'git-email-migrate usage'

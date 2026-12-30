@@ -7,7 +7,8 @@ next to itself.
     gem_engine.py check   RULES                 validate the settings
     gem_engine.py count   RULES REPO            mentions left, for the zsh script
     gem_engine.py patches RULES SRC DST         apply the rules to stash patches
-    gem_engine.py scan    RULES [options] REPO  readable report of what is there
+    gem_engine.py scan    RULES [options] REPO  readable report of what is there,
+                                                or with --list, one line per identity
 
 git-filter-repo imports this file too, and calls on_commit, on_tag, on_blob and
 on_filename. Scanning and replacing share the same rules, so a scan shows what
@@ -487,16 +488,34 @@ def around(data, a, b, binary):
     return data.count(b"\n", 0, a) + 1, lo, len(data) if hi < 0 else hi
 
 
+def print_list(people, emails, label):
+    """One line per identity: count, where, name, address, label, tab-separated."""
+    def field(s):
+        return clean(re.sub(r"[\t\r\n]", " ", s))
+    rows = collections.Counter()
+    for (role, name, email), n in people.items():
+        rows[role, field(name), field(email)] += n
+    for addr, it in emails.items():
+        for where, ids in (("message", it.nmsgs), ("file", it.versions)):
+            if ids:
+                rows[where, "", field(addr)] += len(ids)
+    order = ("author", "committer", "tagger", "message", "file")
+    for (where, name, addr), n in sorted(rows.items(), key=lambda r: (order.index(r[0][0]), -r[1], r[0])):
+        print(n, where, name, addr, field(label), sep="\t")
+
+
 def cmd_scan(rules, a):
     repo, limit = a.repo, None if a.all else a.examples
-    added, paths = history(repo)
+    added, paths = ({}, set()) if a.list else history(repo)     # the list shows no paths
+    people = collections.Counter()          # (role, name, address) -> times used
     emails, names = {}, {}
     lookalikes = collections.Counter()
     candidates, packed = set(), collections.defaultdict(set)
 
     tips = collections.defaultdict(set)     # blob -> branches whose newest commit has it
-    for line in git(repo, "for-each-ref", "--format=%(objectname) %(refname:short) %(symref)",
-                    "refs/heads", "refs/remotes").decode("utf-8", "replace").splitlines():
+    heads = b"" if a.list else git(repo, "for-each-ref", "--format=%(objectname) %(refname:short) %(symref)",
+                                   "refs/heads", "refs/remotes")
+    for line in heads.decode("utf-8", "replace").splitlines():
         oid, ref, symref = line.split(" ", 2)
         if not symref:
             for l in git(repo, "ls-tree", "-r", oid).splitlines():
@@ -544,6 +563,7 @@ def cmd_scan(rules, a):
             meta = (oid[:7], day, clean(msg.split(b"\n")[0])[:60])
             for role, name, email, t in who:
                 nm, em = name.decode("utf-8", "replace"), email.decode("utf-8", "replace").lower()
+                people[role, nm, em] += 1
                 for table, key, title, other in ((emails, em, em, nm), (names, nm.lower(), nm, em)):
                     if key:
                         it = item(table, key, title)
@@ -576,6 +596,10 @@ def cmd_scan(rules, a):
             if typ == "blob" and label == "":
                 for m in _COPYRIGHT.finditer(text.decode("utf-8", "replace")) if b"opyright" in text or b"OPYRIGHT" in text else ():
                     candidates.add(m[1])
+
+    if a.list:
+        print_list(people, emails, a.label or repo)
+        return
 
     # Terms for pass 2. For your own identities also parts and joined forms.
     terms = {}                              # lower-case text -> (title, whole word?)
@@ -760,6 +784,7 @@ def main():
             s.add_argument("-n", "--examples", type=int, default=5)
             s.add_argument("-C", "--context", type=int, default=1)
             s.add_argument("-a", "--all", action="store_true")
+            s.add_argument("-l", "--list", action="store_true")
             s.add_argument("--label")
     a = p.parse_args()
     rules = Rules(a.rules)

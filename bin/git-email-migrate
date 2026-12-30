@@ -20,6 +20,15 @@
 #                               -n N      examples per term (default 5); -a: all
 #                               -C LINES  lines of context (default 1)
 #                               -o FILE   write the report to FILE
+#   scan -l [-o FILE] REPO|FOLDER|URL...
+#                             list the identities instead, to combine between
+#                             repos and machines: a line for each one in each
+#                             repo, tab-separated, with no header:
+#                               count  where  name  address  repo
+#                             where: author, committer or tagger (times used),
+#                             or for addresses in text, which have no name,
+#                             message (commits and tags) or file (versions).
+#                             -t, -n, -a and -C make no difference to it.
 #
 #   1. inventory ROOT...      (every machine)  list repos, stashes, unpushed
 #                             branches, mentions of old text; writes
@@ -109,6 +118,7 @@ usage() {
   (( st )) || fd=1
   print -u$fd "Usage: $prog init"
   print -u$fd "       $prog scan [-t TERM]... [-n N | -a] [-C LINES] [-o FILE] REPO|FOLDER|URL..."
+  print -u$fd "       $prog scan -l [-o FILE] REPO|FOLDER|URL..."
   print -u$fd "       $prog inventory ROOT..."
   print -u$fd "       $prog prepare [-x] ROOT..."
   print -u$fd "       $prog rewrite [-x] [-f URLFILE]... [URL...]"
@@ -439,9 +449,9 @@ EOF
 }
 
 cmd_scan() {
-  local -a opt_t opt_n opt_c opt_o opt_a args targets
+  local -a opt_t opt_n opt_c opt_o opt_a opt_l args targets
   local t dir out="" one=0
-  zparseopts -D -E -F -- t+:=opt_t n:=opt_n C:=opt_c o:=opt_o a=opt_a || usage
+  zparseopts -D -E -F -- t+:=opt_t n:=opt_n C:=opt_c o:=opt_o a=opt_a l=opt_l || usage
   [[ ${1-} == -- ]] && shift
   (( $# )) || usage
   need_engine
@@ -454,7 +464,7 @@ cmd_scan() {
     rules=$tmp/rules.tsv
     write_rules
   fi
-  args=( $opt_n $opt_c $opt_a )
+  args=( $opt_n $opt_c $opt_a $opt_l )
   for t in ${opt_t:#-t}; do args+=("--term=$t"); done
   (( $#opt_o )) && out=${opt_o[2]:A}
   # Folders become the repos inside them; anything that isn't a folder is a URL

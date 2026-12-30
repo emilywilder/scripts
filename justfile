@@ -6,6 +6,10 @@ set shell := ["zsh", "-cu"]
 default:
     @just --list
 
+# List the tools with their helper files and specs, and each file's language.
+list:
+    @./list.zsh
+
 # Copy the tools into $XDG_BIN_HOME (or -d DIR), e.g. `just install -n`.
 [group("install")]
 install *ARGS:

@@ -14,7 +14,8 @@ need packaging of their own get their own repo.
 | `git-find-by-remote` | List the git repos in a folder whose remote URLs match (or with `-v`, don't match) a regex. Also `git find-by-remote`. | zsh, git, grep |
 
 Every command prints its usage with `-h` (or with no arguments); the comment at
-the top of each file has the details.
+the top of each file has the details. In a checkout, `just list` shows each tool
+with its helper files and specs, and the language of each file.
 
 Because each name starts with `git-`, git also runs it as a subcommand once it
 is on your `PATH`: `git stash-backup restore …`.

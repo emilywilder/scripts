@@ -15,6 +15,10 @@ Describe 'git-email-migrate'
   # copy_tool DIR: a copy of the script alone in DIR
   copy_tool() { mkdir -p "$1" && cp "$BIN/git-email-migrate" "$1/"; }
 
+  # real_temp: $T without symlinks, as the script reports its own location.
+  # On macOS, TMPDIR is under /var, a symlink to /private/var.
+  real_temp() { (cd "$T" && pwd -P); }
+
   Describe 'finds gem_engine.py'
     # 'scan' needs the engine but no settings, and changes nothing
     scan() { "$1" scan "$T/repo"; }
@@ -50,7 +54,7 @@ Describe 'git-email-migrate'
       layout() { copy_tool "$T/d/bin" && scan "$T/d/bin/git-email-migrate"; }
       When run layout
       The status should be failure
-      The error should include "gem_engine.py not found; looked in: $T/d/lib/git-email-migrate/gem_engine.py, $T/d/bin/gem_engine.py"
+      The error should include "gem_engine.py not found; looked in: $(real_temp)/d/lib/git-email-migrate/gem_engine.py, $(real_temp)/d/bin/gem_engine.py"
     End
 
     It 'or names a missing GEM_ENGINE'
@@ -100,7 +104,7 @@ Describe 'git-email-migrate'
       layout() { copy_tool "$T/c" && reclone "$(bare_path)" "$T/c/git-email-migrate"; }
       When run layout
       The status should be failure
-      The error should include "stash script not found at $T/c/git-stash-backup"
+      The error should include "stash script not found at $(real_temp)/c/git-stash-backup"
     End
   End
 

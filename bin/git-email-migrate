@@ -30,9 +30,10 @@
 #                             message (commits and tags) or file (versions).
 #                             -t, -n, -a and -C make no difference to it.
 #
-#   1. inventory ROOT...      (every machine)  list repos, stashes, unpushed
-#                             branches, mentions of old text; writes
-#                             $WORK/urls-<host>.txt
+#   1. inventory ROOT...      (every machine)  list repos, stashes,
+#                             unpushed branches, mentions of old text, and
+#                             what to sort out first (Warnings, below);
+#                             writes $WORK/urls-<host>.txt
 #   2. prepare [-x] ROOT...   (every machine)  back up each GitHub repo, record
 #                             its branches, push branches that differ from
 #                             origin as wip/<host>/<clone>/<branch>, <clone>
@@ -59,6 +60,11 @@
 # and 'rewrite-local' — stash them first (stashes are shared and carried over).
 #   6. verify ROOT...         (every machine)  check nothing old remains
 #   7. cleanup [-x] ROOT...   (every machine)  delete this host's wip/ branches
+#
+# Warnings from 'inventory':
+#
+#   <url> is cloned in N folders
+#       Each is migrated on its own. Check them, or delete the ones you don't need.
 #
 # Before step 4, set your global identity:  git config --global user.email NEW
 # Don't commit, push or pull between step 2 and step 4 on any machine.
@@ -494,8 +500,9 @@ cmd_inventory() {
   load_config
   allow_other_owners
   find_repos "$@"
-  local r kind n s u d w mail who b sha rsha
+  local r kind n s u d w mail who b sha rsha url key
   local -a urls others overrides dirty_local dirty_wts
+  local -A key_url key_repos key_count
   printf '%-6s %5s %8s %5s %5s %5s  %s\n' TYPE STASH UNPUSHED WTREE DIRTY OLD PATH
   for r in $repos; do
     kind=$(repo_kind $r)
@@ -503,7 +510,13 @@ cmd_inventory() {
     s=$(stash_count $r)
     u=-
     if [[ $kind == origin ]]; then
-      urls+=( "$(git -C $r remote get-url origin)" )
+      url=$(git -C $r remote get-url origin)
+      urls+=( $url )
+      if key=$(url_key $url); then
+        : ${key_url[$key]:=$url}
+        key_repos[$key]+="${key_repos[$key]:+, }${(D)r}"
+        key_count[$key]=$(( ${key_count[$key]:-0} + 1 ))
+      fi
       u=0
       for b sha in $(git -C $r for-each-ref --format='%(refname:strip=2) %(objectname)' refs/heads); do
         rsha=$(git -C $r rev-parse -q --verify "refs/remotes/origin/$b" 2>/dev/null)
@@ -529,6 +542,9 @@ cmd_inventory() {
   if [[ -z $who ]] || is_old $who; then
     warn "global user.email is '${who:-unset}' — set it to $new_email before 'reclone'"
   fi
+  for key in ${(ko)key_count}; do
+    (( key_count[$key] > 1 )) && warn "${key_url[$key]} is cloned in ${key_count[$key]} folders: ${key_repos[$key]}"
+  done
   for r in $overrides; do warn "${(D)r} sets the old address in its own config: git -C ${(q-)r} config --unset user.email"; done
   for r in $others; do warn "${(D)r} has remotes but none named origin — not handled; skipped"; done
   for r in $dirty_wts; do warn "worktree ${(D)r} has uncommitted changes — stash them (git -C ${(q-)r} stash -u); stashes are carried over"; done

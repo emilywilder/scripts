@@ -1,5 +1,6 @@
 # shellcheck shell=sh
-# What 'inventory' says about folders that share an origin.
+# What 'inventory' and 'prepare' say about a repo and its origin: folders that
+# share one, and history that isn't in it.
 
 Describe 'git-email-migrate and origin'
   setup() {
@@ -27,6 +28,19 @@ Describe 'git-email-migrate and origin'
       git -C "$T/seed-$1" push -q "$(url "$1.git")" main
   }
   clone() { git clone -q "$(url "$1")" "$T/src/$2"; }
+  heads() { git -C "$T/remote/me/$1.git" for-each-ref --format='%(refname) %(objectname)' refs/heads; }
+
+  # restarted_repo: src/old-copy is a clone of a repo that was then started
+  # again on main. Its own branch, master, was deleted on origin after the
+  # clone, so only its stale origin/master still connects the two.
+  restarted_repo() {
+    git init -q --bare "$T/remote/me/again.git" && git init -q -b master "$T/before" &&
+      commit "$T/before" 'before the restart' &&
+      git -C "$T/before" push -q "$(url again.git)" master &&
+      git clone -q -b master "$(url again.git)" "$T/src/old-copy" &&
+      git init -q "$T/after" && commit "$T/after" 'after the restart' &&
+      git -C "$T/after" push -q "$(url again.git)" main :master
+  }
 
   Describe 'folders that share an origin'
     It 'are named in one warning'
@@ -37,6 +51,89 @@ Describe 'git-email-migrate and origin'
       When run shared
       The status should be success
       The output should eq "  warning: $(url proj.git) is cloned in 2 folders: ~/src/a, ~/src/b"
+    End
+  End
+
+  Describe 'history that is not in origin'
+    It 'is reported by inventory, behind a stale remote-tracking branch'
+      inventory() { restarted_repo && gem inventory "$T/src"; }
+      When run inventory
+      The status should be success
+      The output should be present
+      The error should include "warning: ~/src/old-copy shares no history with origin ($(url again.git))"
+      The error should not include "'reclone'"
+    End
+
+    It 'makes prepare -x refuse the repo and carry on with the others'
+      prepare() {
+        restarted_repo && clone proj.git z && commit "$T/src/z" unpushed || return 1
+        before=$(heads again)
+        gem prepare -x "$T/src"
+        _st=$?
+        [ "$(heads again)" = "$before" ] && echo 'again: nothing pushed'
+        echo "proj: $(heads proj | grep -c refs/heads/wip/) wip branch"
+        return $_st
+      }
+      When run prepare
+      The status should eq 1
+      The output should include 'again: nothing pushed'
+      The output should include 'proj: 1 wip branch'
+      The error should include "1 repo(s) need attention:
+  ~/src/old-copy shares no history with origin ($(url again.git))"
+    End
+
+    It 'makes the prepare dry run refuse it too'
+      dry_run() {
+        restarted_repo && git -C "$T/src/old-copy" fetch -q --prune && gem prepare "$T/src"
+      }
+      When run dry_run
+      The status should eq 1
+      The output should not include 'push as'
+      The error should include "  ~/src/old-copy shares no history with origin ($(url again.git))"
+    End
+
+    It 'does not mean a new branch from main'
+      new_branch() {
+        clone proj.git topic && git -C "$T/src/topic" switch -q -c topic &&
+          commit "$T/src/topic" 'new work' && git -C "$T/src/topic" branch -q -D main &&
+          gem inventory "$T/src" && gem prepare -x "$T/src"
+      }
+      When run new_branch
+      The status should be success
+      The output should include 'branch topic: push as'
+      The error should not include 'shares no history'
+    End
+
+    It 'is expected after rewrite, and the warning says so'
+      rewritten() {
+        clone proj.git a && gem prepare -x "$T/src" && gem rewrite -x "$(url proj.git)" &&
+          gem inventory "$T/src"
+      }
+      When run rewritten
+      The status should be success
+      The output should be present
+      The error should include "shares no history with origin ($(url proj.git)); expected if 'rewrite' has run"
+    End
+  End
+
+  Describe 'a failed fetch'
+    unreachable() { clone proj.git a && mv "$T/remote/me/proj.git" "$T/remote/me/gone.git"; }
+
+    It 'is reported by inventory, without a count from the last fetch'
+      inventory() { unreachable && gem inventory "$T/src"; }
+      When run inventory
+      The status should be success
+      The line 2 of output should match pattern 'origin *0 *[?] *'
+      The error should include "warning: ~/src/a: fetch from origin ($(url proj.git)) failed"
+    End
+
+    It 'makes prepare -x list the repo'
+      prepare() { unreachable && gem prepare -x "$T/src"; }
+      When run prepare
+      The status should eq 1
+      The output should not include 'back up'
+      The error should include 'fetch from origin failed'
+      The error should include '1 repo(s) need attention'
     End
   End
 End

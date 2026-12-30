@@ -30,7 +30,7 @@
 #                             message (commits and tags) or file (versions).
 #                             -t, -n, -a and -C make no difference to it.
 #
-#   1. inventory ROOT...      (every machine)  list repos, stashes,
+#   1. inventory ROOT...      (every machine)  fetch, then list repos, stashes,
 #                             unpushed branches, mentions of old text, and
 #                             what to sort out first (Warnings, below);
 #                             writes $WORK/urls-<host>.txt
@@ -61,10 +61,18 @@
 #   6. verify ROOT...         (every machine)  check nothing old remains
 #   7. cleanup [-x] ROOT...   (every machine)  delete this host's wip/ branches
 #
-# Warnings from 'inventory':
+# Warnings from 'inventory', and from 'prepare' except the first:
 #
 #   <url> is cloned in N folders
 #       Each is migrated on its own. Check them, or delete the ones you don't need.
+#   <repo> shares no history with origin (<url>)
+#       Its branches and origin have no commit in common, so 'prepare' refuses
+#       it. Remove origin (git -C <repo> remote remove origin) so it's handled
+#       as local-only, or push it to its own repo. But if 'rewrite' has already
+#       run, this is expected until 'reclone': leave origin alone.
+#   <repo>: fetch from origin (<url>) failed
+#       Nothing was compared with origin (UNPUSHED shows ?). 'prepare -x' stops
+#       there for that repo.
 #
 # Before step 4, set your global identity:  git config --global user.email NEW
 # Don't commit, push or pull between step 2 and step 4 on any machine.
@@ -104,7 +112,7 @@ fi
 engine=${engine:a}
 python=${GEM_PYTHON:-python3}
 typeset -a old_emails old_names extra_replacements repos reply m_notes
-typeset -A cmap
+typeset -A cmap attention   # attention: repo → why, for for_each's list
 new_email="" new_name="" replace_in_files=0 replace_in_paths=0 binary_mentions=stop
 rules="" m_total=0 m_detail=""
 
@@ -156,11 +164,21 @@ need_engine() {
     die "python3 (3.8 or newer) not found (try: nix-shell -p git-filter-repo python3, or set GEM_PYTHON)"
 }
 
+config_count=${GIT_CONFIG_COUNT:-0}   # before allow_other_owners adds to it
+
 # allow_other_owners : let git read repos that belong to another account, such
 # as Windows folders under WSL. Only for commands that never write to a repo.
 allow_other_owners() {
-  local n=${GIT_CONFIG_COUNT:-0}
+  local n=$config_count
   export GIT_CONFIG_COUNT=$(( n + 1 )) "GIT_CONFIG_KEY_$n=safe.directory" "GIT_CONFIG_VALUE_$n=*"
+}
+
+# fetch_origin R : update R's origin/* branches, dropping those deleted there.
+# Without allow_other_owners, as this writes to R. The explicit refspec keeps
+# --prune off tags and local branches, whatever git's config says.
+fetch_origin() {
+  GIT_CONFIG_COUNT=$config_count git -C $1 fetch -q --prune origin \
+    '+refs/heads/*:refs/remotes/origin/*'
 }
 
 run_engine() { PYTHONDONTWRITEBYTECODE=1 $python $engine "$@" }
@@ -360,6 +378,25 @@ repo_kind() {
   fi
 }
 
+# unrelated R : whether R has branches, but no commit of them is in origin/*
+unrelated() {
+  local all own
+  all=$(git -C $1 rev-list --count --branches) &&
+    own=$(git -C $1 rev-list --count --branches --not --remotes=origin) ||
+    die "could not compare ${(D)1} with origin"
+  (( all && all == own ))
+}
+
+# unrelated_msg R : what to say about it. The rewrite gives origin a new
+# history, so a prepared repo looks like this until it is recloned.
+unrelated_msg() {
+  local st=$WORK/state/$host/$(state_key $1) msg
+  msg="${(D)1} shares no history with origin ($(git -C $1 remote get-url origin))"
+  [[ -e $st.branches && ! -e $st.recloned ]] &&
+    msg+="; expected if 'rewrite' has run: go on to 'reclone', and keep origin"
+  print -r -- $msg
+}
+
 find_repos() {
   (( $# )) || die "give one or more folders to search, e.g. ~/src"
   local root g r
@@ -402,7 +439,7 @@ for_each() {
   (( execute )) || info "DRY RUN — nothing was changed. Add -x to do it."
   if (( $#failed )); then
     print -u2 "${#failed} repo(s) need attention:"
-    for r in $failed; do print -ru2 -- "  ${(D)r}"; done
+    for r in $failed; do print -ru2 -- "  ${attention[$r]:-${(D)r}}"; done
     return 1
   fi
   return 0
@@ -501,7 +538,7 @@ cmd_inventory() {
   allow_other_owners
   find_repos "$@"
   local r kind n s u d w mail who b sha rsha url key
-  local -a urls others overrides dirty_local dirty_wts
+  local -a urls others overrides dirty_local dirty_wts fetched unfetched
   local -A key_url key_repos key_count
   printf '%-6s %5s %8s %5s %5s %5s  %s\n' TYPE STASH UNPUSHED WTREE DIRTY OLD PATH
   for r in $repos; do
@@ -517,11 +554,17 @@ cmd_inventory() {
         key_repos[$key]+="${key_repos[$key]:+, }${(D)r}"
         key_count[$key]=$(( ${key_count[$key]:-0} + 1 ))
       fi
-      u=0
-      for b sha in $(git -C $r for-each-ref --format='%(refname:strip=2) %(objectname)' refs/heads); do
-        rsha=$(git -C $r rev-parse -q --verify "refs/remotes/origin/$b" 2>/dev/null)
-        [[ $sha == $rsha ]] || (( u++ ))
-      done
+      if fetch_origin $r; then
+        fetched+=($r)
+        u=0
+        for b sha in $(git -C $r for-each-ref --format='%(refname:strip=2) %(objectname)' refs/heads); do
+          rsha=$(git -C $r rev-parse -q --verify "refs/remotes/origin/$b" 2>/dev/null)
+          [[ $sha == $rsha ]] || (( u++ ))
+        done
+      else
+        unfetched+=($r)
+        u='?'
+      fi
     fi
     worktrees $r
     w=$#reply
@@ -545,6 +588,12 @@ cmd_inventory() {
   for key in ${(ko)key_count}; do
     (( key_count[$key] > 1 )) && warn "${key_url[$key]} is cloned in ${key_count[$key]} folders: ${key_repos[$key]}"
   done
+  for r in $unfetched; do
+    warn "${(D)r}: fetch from origin ($(git -C $r remote get-url origin)) failed (see above), so it wasn't compared with origin"
+  done
+  for r in $fetched; do
+    unrelated $r && warn "$(unrelated_msg $r)"
+  done
   for r in $overrides; do warn "${(D)r} sets the old address in its own config: git -C ${(q-)r} config --unset user.email"; done
   for r in $others; do warn "${(D)r} has remotes but none named origin — not handled; skipped"; done
   for r in $dirty_wts; do warn "worktree ${(D)r} has uncommitted changes — stash them (git -C ${(q-)r} stash -u); stashes are carried over"; done
@@ -567,9 +616,16 @@ prepare_one() {
     warn "uncommitted changes in ${(D)wt} — stash them (git -C ${(q-)wt} stash -u) before 'reclone'; stashes are carried over"
   done
   if (( execute )); then
-    git -C $r fetch -q origin || { err "fetch from origin failed"; return 1 }
+    fetch_origin $r || { err "fetch from origin failed"; return 1 }
   else
     step "(dry run uses the last fetch; -x fetches first)"
+  fi
+  # Before the first fetch there is nothing to compare with
+  lines git -C $r for-each-ref refs/remotes/origin
+  if (( execute || $#reply )) && unrelated $r; then
+    attention[$r]=$(unrelated_msg $r)
+    err $attention[$r]
+    return 1
   fi
   for b sha in $(git -C $r for-each-ref --format='%(refname:strip=2) %(objectname)' refs/heads); do
     rsha=$(git -C $r rev-parse -q --verify "refs/remotes/origin/$b" 2>/dev/null)

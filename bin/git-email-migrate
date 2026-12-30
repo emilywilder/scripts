@@ -140,6 +140,13 @@ need_engine() {
     die "python3 (3.8 or newer) not found (try: nix-shell -p git-filter-repo python3, or set GEM_PYTHON)"
 }
 
+# allow_other_owners : let git read repos that belong to another account, such
+# as Windows folders under WSL. Only for commands that never write to a repo.
+allow_other_owners() {
+  local n=${GIT_CONFIG_COUNT:-0}
+  export GIT_CONFIG_COUNT=$(( n + 1 )) "GIT_CONFIG_KEY_$n=safe.directory" "GIT_CONFIG_VALUE_$n=*"
+}
+
 run_engine() { PYTHONDONTWRITEBYTECODE=1 $python $engine "$@" }
 
 # one tab-separated line per rule, for gem_engine.py
@@ -191,6 +198,9 @@ load_config() {
 # Stops the script if it can't tell, so a failure never looks like "none".
 measure() {
   local out
+  # The engine reads any repo. Without allow_other_owners, stop here if git
+  # refuses this one, or a phase that writes would act on empty git output.
+  git -C $1 rev-parse --git-dir >/dev/null || die "could not search ${(D)1}"
   out=$(run_engine count $rules $1) || die "could not search ${(D)1}"
   m_notes=( "${(@f)out}" )
   m_total=$m_notes[1] m_detail=$m_notes[2]
@@ -428,6 +438,7 @@ cmd_scan() {
   [[ ${1-} == -- ]] && shift
   (( $# )) || usage
   need_engine
+  allow_other_owners
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/gem.XXXXXX") || die "mktemp failed"
   if [[ -r $WORK/config.zsh ]]; then
     load_config
@@ -464,6 +475,7 @@ cmd_scan() {
 
 cmd_inventory() {
   load_config
+  allow_other_owners
   find_repos "$@"
   local r kind n s u d w mail who b sha rsha
   local -a urls others overrides dirty_local dirty_wts
@@ -966,6 +978,7 @@ cmd_rewrite_local() {
 
 cmd_verify() {
   load_config
+  allow_other_owners
   find_repos "$@"
   local r n who found=0
   for r in $repos; do

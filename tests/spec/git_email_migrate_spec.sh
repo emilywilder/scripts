@@ -103,6 +103,76 @@ Describe 'git-email-migrate'
       The error should include "stash script not found at $T/c/git-stash-backup"
     End
   End
+
+  Describe 'on a repo owned by another user'
+    # Git's own test switch: every repo looks like someone else's
+    foreign() { GIT_TEST_ASSUME_DIFFERENT_OWNER=1 "$@"; }
+    gem() { foreign "$BIN/git-email-migrate" "$@"; }
+    settings() {
+      mkdir -p "$GEM_WORK"
+      printf '%s\n' "old_emails=( 'test@example.com' )" "new_email='new@example.net'" > "$GEM_WORK/config.zsh"
+    }
+
+    It 'is refused by plain git, so these specs test something'
+      When run foreign git -C "$T/repo" rev-parse --git-dir
+      The status should be failure
+      The error should include 'dubious ownership'
+    End
+
+    It 'scans the repo'
+      When run gem scan "$T/repo"
+      The status should be success
+      The output should include '● test@example.com'
+      The error should not include 'error:'
+    End
+
+    It 'scans a bare repo'
+      bare() { git clone -q --bare "$T/repo" "$T/bare.git" && gem scan "$T/bare.git"; }
+      When run bare
+      The status should be success
+      The output should include '● test@example.com'
+      The error should not include 'error:'
+    End
+
+    It 'counts what is left in it'
+      count() {
+        printf 'email\ttest@example.com\tnew@example.net\n' > "$T/rules.tsv"
+        PYTHONDONTWRITEBYTECODE=1 foreign python3 "$ENGINE" count "$T/rules.tsv" "$T/repo"
+      }
+      When run count
+      The status should be success
+      The line 1 of output should eq 2
+    End
+
+    It 'inventories it with its real type'
+      inventory() {
+        settings && git -C "$T/repo" remote add origin https://host.example/me/repo.git &&
+          gem inventory "$T/repo"
+      }
+      When run inventory
+      The status should be success
+      The line 2 of output should start with 'origin'
+      The error should be defined
+    End
+
+    It 'verifies it'
+      verify() { settings && gem verify "$T/repo"; }
+      When run verify
+      The status should be failure
+      The output should include 'FOUND     2'
+      The error should not include 'error:'
+    End
+
+    It 'still refuses to rewrite it'
+      rewrite_local() {
+        settings && git config --global user.email new@example.net && gem rewrite-local -x "$T/repo"
+      }
+      When run rewrite_local
+      The status should be failure
+      The output should not include 'back up'
+      The error should include 'could not search'
+    End
+  End
 End
 
 Describe 'git-email-migrate usage'

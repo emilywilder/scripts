@@ -197,8 +197,14 @@ def on_filename(name):
 
 # ------------------------------------------------------------ reading git ----
 
+def git_cmd(repo, *args):
+    """The command line for every git call here. They only read, so they may
+    also read repos owned by another account (Windows folders under WSL)."""
+    return ["git", "--no-optional-locks", "-c", "safe.directory=*", "-C", repo, *args]
+
+
 def git(repo, *args):
-    p = subprocess.run(["git", "--no-optional-locks", "-C", repo, *args], stdout=subprocess.PIPE)
+    p = subprocess.run(git_cmd(repo, *args), stdout=subprocess.PIPE)
     if p.returncode:
         sys.exit("gem_engine: 'git %s' failed in %s" % (args[0], repo))
     return p.stdout
@@ -207,7 +213,7 @@ def git(repo, *args):
 def revs(repo):
     """Everything reachable: all refs, worktree checkouts and every stash."""
     stashes = []
-    if subprocess.run(["git", "-C", repo, "rev-parse", "-q", "--verify", "refs/stash"],
+    if subprocess.run(git_cmd(repo, "rev-parse", "-q", "--verify", "refs/stash"),
                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
         stashes = git(repo, "log", "-g", "--format=%H", "refs/stash").decode().split()
     return ["--all"] + stashes
@@ -218,10 +224,10 @@ def objects(repo, which):
     ids = [l.split(b" ")[0] for l in git(repo, "rev-list", "--objects", *revs(repo)).splitlines()]
     if not ids:
         return
-    p = subprocess.run(["git", "-C", repo, "cat-file", "--batch-check=%(objecttype) %(objectname)"],
+    p = subprocess.run(git_cmd(repo, "cat-file", "--batch-check=%(objecttype) %(objectname)"),
                        input=b"\n".join(ids) + b"\n", stdout=subprocess.PIPE, check=True)
     want = [l.split()[1] for l in p.stdout.splitlines() if l.split()[0].decode() in which]
-    p = subprocess.Popen(["git", "-C", repo, "cat-file", "--batch"],
+    p = subprocess.Popen(git_cmd(repo, "cat-file", "--batch"),
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     for oid in want:
         p.stdin.write(oid + b"\n")
@@ -580,7 +586,7 @@ def cmd_scan(rules, a):
     mine_name = [o for k, o, _ in rules.rules if k == "name"]
     if not mine_mail and not mine_name:     # no settings yet: whoever git says you are
         for key, lst in (("user.email", mine_mail), ("user.name", mine_name)):
-            p = subprocess.run(["git", "-C", repo, "config", key], stdout=subprocess.PIPE)
+            p = subprocess.run(git_cmd(repo, "config", key), stdout=subprocess.PIPE)
             if p.stdout.strip():
                 lst.append(p.stdout.decode().strip())
     for em in mine_mail:                    # names used with your addresses are yours

@@ -172,6 +172,35 @@ Describe 'git-email-migrate'
       The output should not include 'back up'
       The error should include 'could not search'
     End
+
+    Describe 'reports it instead of skipping it:'
+      Parameters
+        prepare
+        reclone
+        cleanup
+      End
+
+      It "$1"
+        phase() { settings && git config --global user.email new@example.net && gem "$1" "$T/repo"; }
+        When run phase "$1"
+        The status should be failure
+        The output should include 'DRY RUN'
+        The error should include "git can't read"
+        The error should include 'safe.directory'
+        The error should include '1 repo(s) need attention'
+      End
+    End
+
+    It 'prepares it once safe.directory names it'
+      trusted() {
+        settings && git -C "$T/repo" remote add origin https://host.example/me/repo.git &&
+          git config --global --add safe.directory "$(cd "$T/repo" && pwd -P)" && gem prepare "$T/repo"
+      }
+      When run trusted
+      The status should be success
+      The output should include 'branch main: push as'
+      The error should be defined
+    End
   End
 End
 

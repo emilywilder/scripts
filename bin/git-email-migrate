@@ -372,6 +372,13 @@ for_each() {
   local kind=$1 fn=$2 r
   local -a failed
   for r in $repos; do
+    # A repo git can't read looks like one without remotes, which the origin
+    # phases would skip. ('rewrite-local' does visit it, and stops in measure.)
+    if [[ $kind == origin ]] && ! git -C $r rev-parse --git-dir >/dev/null; then
+      err "git can't read ${(D)r} (see above); skipped"
+      failed+=($r)
+      continue
+    fi
     [[ $(repo_kind $r) == $kind ]] || continue
     $fn $r || failed+=($r)
   done

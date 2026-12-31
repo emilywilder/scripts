@@ -7,6 +7,7 @@ next to itself.
     gem_engine.py check   RULES                 validate the settings
     gem_engine.py count   RULES REPO            mentions left, for the zsh script
     gem_engine.py agents  RULES REPO            agents' lines agent_trailers doesn't map
+    gem_engine.py clashes RULES REPO            path_renames that would overwrite a file
     gem_engine.py patches RULES SRC DST         apply the rules to stash patches
     gem_engine.py scan    RULES [options] REPO  readable report of what is there,
                                                 or with --list, one line per identity
@@ -114,6 +115,7 @@ class Rules:
                      "agent_lines": "keep"}
         self.rules = []
         self.agent_map = {}                 # lower-case agent name -> b"agent:model", or b"" to drop
+        self.renames = []                   # path_renames, as written
         with open(path, encoding="utf-8") as f:
             for line in f:
                 kind, a, b = line.rstrip("\n").split("\t")
@@ -121,6 +123,8 @@ class Rules:
                     self.opts[a] = b
                 elif kind == "agent":
                     self.agent_map[a.lower().encode()] = b.encode()
+                elif kind == "path":
+                    self.renames.append((a, b))
                 else:
                     self.rules.append((kind, a, b))
                     if kind == "email":     # as written in URLs
@@ -131,6 +135,7 @@ class Rules:
         self.fix_agents = self.opts["agent_lines"] == "fix"
         self.new_name = self.opts["new_name"].encode()
         self.emails = {o.lower().encode(): n.encode() for k, o, n in self.rules if k == "email"}
+        self.paths = {o.encode(): n.encode() for o, n in self.renames}
         self.all = Matcher(self.rules)
         self.addr = Matcher([r for r in self.rules if r[0] != "name"])
         self.loose = Matcher([r for r in self.rules if r[0] == "email" or " " in r[1]], bounded=False)
@@ -153,9 +158,33 @@ class Rules:
         for n in news:
             if self.all.find(n.encode()):
                 return "the replacement '%s' itself contains something you are replacing" % n
+        return self.check_renames()
+
+    def check_renames(self):
+        news = {n for _, n in self.renames}
+        for p in [p for pair in self.renames for p in pair]:
+            if re.search(r'[\x00-\x1f\x7f"\\]', p):
+                return "path_renames: '%s' has a quote, backslash or control character" % clean(p)
+            if any(part.lower() in ("", ".", "..", ".git") for part in p.split("/")):
+                return "path_renames: '%s' isn't a file's path from the top of the repo" % p
+        if len(self.paths) < len(self.renames):
+            return "path_renames gives the same old path twice"
+        for n in sorted(news):
+            if n.encode() in self.paths:
+                return "path_renames: '%s' is both an old and a new path" % n
+            if any(up.decode() in news for up in parents(n.encode())):
+                return "path_renames: '%s' would be inside another new path" % n
+            if self.in_paths and self.all.find(n.encode()):
+                return "path_renames: '%s' contains something replace_in_paths=1 replaces" % n
         return None
 
     # What a rewrite does to each kind of thing ------------------------------
+    def path(self, name):
+        """A file's new path. path_renames wins, and only matches a whole path."""
+        if name in self.paths:
+            return self.paths[name]
+        return self.all.sub(name) if self.in_paths and name else name
+
     def person(self, name, email):
         new = self.emails.get(email.lower())
         if new is not None:
@@ -205,6 +234,12 @@ class Rules:
             for e in ("utf-8", "utf-16-le", "utf-16-be"):
                 data = self.all.sub(data, e)
         return data
+
+
+def parents(path):
+    """The folders a path is in: b'a' and b'a/b' for b'a/b/c'."""
+    parts = path.split(b"/")
+    return [b"/".join(parts[:i]) for i in range(1, len(parts))]
 
 
 def blob_kind(data):
@@ -269,8 +304,7 @@ def on_blob(b):
 
 
 def on_filename(name):
-    r = _r()
-    return r.all.sub(name) if r.in_paths and name else name
+    return _r().path(name)
 
 
 # ------------------------------------------------------------ reading git ----
@@ -387,7 +421,8 @@ def cmd_count(rules, repo):
             agent_msgs += bool(left)
             unmapped.update(left)
     added, paths = history(repo)
-    npaths = sum(rules.all.find(p) for p in paths)
+    renames = len(paths & set(rules.paths))
+    npaths = sum(rules.all.find(p) for p in paths if p not in rules.paths)
     nrefs = [r.decode() for r in ref_names(repo) if rules.all.find(r)]
 
     total = people + msgs + agent_msgs
@@ -406,6 +441,9 @@ def cmd_count(rules, repo):
     elif files or stuck:
         notes.append("%s mention it and are left as they are (replace_in_files=0)"
                      % plural(files + stuck, "file version"))
+    if rules.paths:
+        total += renames
+        detail.append(plural(renames, "path") + " in path_renames")
     if rules.in_paths:
         total += npaths
         detail.append(plural(npaths, "file path"))
@@ -444,16 +482,102 @@ def cmd_agents(rules, repo):
         print(n, clean(name), sep="\t")
 
 
+# ---------------------------------------------------------------- clashes ----
+
+def clashes(rules, repo):
+    """{(old path, what is in its way): a commit with both} for path_renames.
+
+    git-filter-repo only notices when one commit changes both files. Otherwise
+    one silently replaces the other, so look in every commit's tree. Paths that
+    are never there together are fine, such as a file already renamed by hand.
+    """
+    if not rules.paths:
+        return {}
+    ask = set(rules.paths) | set(rules.paths.values())
+    ask = sorted(ask.union(*(parents(n) for n in rules.paths.values())))
+    commits = git(repo, "rev-list", *revs(repo)).split()
+    p = subprocess.run(git_cmd(repo, "cat-file", "--batch-check=%(objecttype)"),
+                       input=b"".join(c + b":" + a + b"\n" for c in commits for a in ask),
+                       stdout=subprocess.PIPE, check=True)
+    kinds = p.stdout.splitlines()
+    if len(kinds) != len(commits) * len(ask):
+        sys.exit("gem_engine: can't list the files in " + repo)
+    found = {}
+    for i, c in enumerate(commits):
+        files, folders = set(), set()
+        for a, kind in zip(ask, kinds[i * len(ask):(i + 1) * len(ask)]):
+            if kind in (b"blob", b"commit"):    # a commit is a submodule
+                files.add(a)
+            elif kind == b"tree":
+                folders.add(a)
+        for old, new in rules.paths.items():
+            if old not in files:
+                continue
+            ways = {new} & (files | folders)
+            ways |= {o for o in files if o != old and rules.paths.get(o) == new}
+            ways |= {up for up in parents(new) if up in files and up not in rules.paths}
+            for way in ways:
+                found.setdefault((old, way), c.decode())
+    return found
+
+
+def cmd_clashes(rules, repo):
+    """One line for each, for the zsh script."""
+    for (old, way), commit in sorted(clashes(rules, repo).items()):
+        print("'%s' → '%s': commit %s also has '%s'"
+              % (clean(old), clean(rules.paths[old]), commit[:9], clean(way)))
+
+
 # ---------------------------------------------------------------- patches ----
 
 _HUNK = re.compile(rb"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+_NAME_HEADER = re.compile(rb"(--- |\+\+\+ |(?:rename|copy) (?:from|to) )(.*?)(\t?)")
+_BOTH_NAMES = re.compile(rb'diff --git (?:a/(.*) b/\1|"a/(.*)" "b/\2")')
+
+
+def unquoted(name):
+    """A path as git quotes it in a patch, without the quotes and octal codes."""
+    if name[:1] != b'"':
+        return name
+    return re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8) & 255]), name[1:-1])
+
+
+def quoted(name):
+    """A path for a patch header, quoted unless it is plain ASCII with no spaces."""
+    if re.fullmatch(rb"[!-~]+", name):
+        return name
+    return b'"' + re.sub(rb"[^ -~]", lambda m: b"\\%03o" % m[0][0], name) + b'"'
+
+
+def renamed_header(rules, line):
+    """A patch's header line with path_renames applied, or None if it names none.
+
+    A 'diff --git' line with two different names stays: for those, git reads the
+    names from the 'rename' or 'copy' lines.
+    """
+    if not rules.paths:
+        return None
+    m = _BOTH_NAMES.fullmatch(line)
+    if m:
+        new = rules.paths.get(unquoted(b'"' + m[2] + b'"') if m[1] is None else m[1])
+        return new and b"diff --git " + quoted(b"a/" + new) + b" " + quoted(b"b/" + new)
+    m = _NAME_HEADER.fullmatch(line)
+    if m:
+        name, side = unquoted(m[2]), b""
+        if m[1] in (b"--- ", b"+++ "):
+            side, name = name[:2], name[2:]     # a/ or b/
+        new = rules.paths.get(name)
+        if new:
+            new = quoted(side + new)
+            return m[1] + new + (b"" if new[:1] == b'"' else m[3])
+    return None
 
 
 def patch_text(rules, data):
     """Apply the rules to a stash patch the way the rewrite changed the files.
 
     Only hunk contents and the recorded message change; file headers change only
-    with replace_in_paths, and binary sections never.
+    with replace_in_paths or path_renames, and binary sections never.
     """
     out, old, new, binary, header = [], 0, 0, False, True
     for line in data.split(b"\n"):
@@ -471,15 +595,21 @@ def patch_text(rules, data):
             old, new = int(m[1] or 1), int(m[2] or 1)
         elif line.startswith(b"diff --git "):
             binary = header = False
-            if rules.in_paths:
+            new_line = renamed_header(rules, line)
+            if new_line:
+                line = new_line
+            elif rules.in_paths:
                 line = rules.all.sub(line)
         elif line.startswith(b"GIT binary patch"):
             binary = True
         elif header and line.startswith(b"# Message: "):
             line = b"# Message: " + rules.message(line[11:])
-        elif rules.in_paths and not binary and \
-                line.startswith((b"--- ", b"+++ ", b"rename ", b"copy ")):
-            line = rules.all.sub(line)
+        elif not binary and line.startswith((b"--- ", b"+++ ", b"rename ", b"copy ")):
+            new_line = renamed_header(rules, line)
+            if new_line:
+                line = new_line
+            elif rules.in_paths:
+                line = rules.all.sub(line)
         out.append(line)
     return b"\n".join(out)
 
@@ -867,13 +997,18 @@ def cmd_scan(rules, a):
 
     every = re.compile(b"|".join([_core("name", t, "utf-8") for _, t, _ in finders] +
                                  [re.escape(e.encode()) for e in emails]) or rb"(?!)", re.I)
-    for title, found in (("FILE PATHS", sorted(p for p in paths if every.search(p))),
+    in_way = clashes(rules, repo)
+    for title, found in (("FILE PATHS", sorted((p for p in paths if p in rules.paths or every.search(p)),
+                                               key=lambda p: (p not in rules.paths, p))),
                          ("BRANCH AND TAG NAMES", sorted(r for r in ref_names(repo) if every.search(r)))):
         if found:
             print("\n" + title + "\n" + "-" * len(title))
             for p in found[:None if a.all else 20]:
-                new = rules.all.sub(p) if title == "FILE PATHS" and rules.in_paths else p
+                new = rules.path(p) if title == "FILE PATHS" else p
                 print("  " + clean(p) + ("  → " + clean(new) if new != p else ""))
+                for (old, way), commit in sorted(in_way.items()) if title == "FILE PATHS" else ():
+                    if old == p:
+                        print("      CAN'T BE RENAMED: commit %s also has %s" % (commit[:9], clean(way)))
             if not a.all and len(found) > 20:
                 print("  … %d more (-a shows all)" % (len(found) - 20))
     if lookalikes:
@@ -895,7 +1030,8 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     p = argparse.ArgumentParser(prog="gem_engine.py")
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name, args in (("check", ()), ("count", ("repo",)), ("agents", ("repo",)), ("patches", ("src", "dst")), ("scan", ("repo",))):
+    for name, args in (("check", ()), ("count", ("repo",)), ("agents", ("repo",)),
+                       ("clashes", ("repo",)), ("patches", ("src", "dst")), ("scan", ("repo",))):
         s = sub.add_parser(name)
         s.add_argument("rules")
         for x in args:
@@ -916,6 +1052,8 @@ def main():
         cmd_count(rules, a.repo)
     elif a.cmd == "agents":
         cmd_agents(rules, a.repo)
+    elif a.cmd == "clashes":
+        cmd_clashes(rules, a.repo)
     elif a.cmd == "patches":
         cmd_patches(rules, a.src, a.dst)
     elif a.cmd == "scan":

@@ -65,6 +65,9 @@
 # into the Assisted-by lines agent_trailers gives each agent, and drop their
 # session links and "Generated with" lines. A repo with an agent that
 # agent_trailers doesn't name is left alone and listed; 'scan' shows them all.
+# Single files: path_renames in the settings gives a file another path in the
+# whole history. A repo where that would overwrite another file is left alone
+# and listed; 'scan' shows each rename.
 #   6. verify ROOT...         (every machine)  check nothing old remains
 #   7. cleanup [-x] ROOT...   (every machine)  delete this host's wip/ branches
 #
@@ -123,7 +126,7 @@ if [[ -z $engine ]]; then             # the first place that has it
 fi
 engine=${engine:a}
 python=${GEM_PYTHON:-python3}
-typeset -a old_emails old_names extra_replacements agent_trailers repos reply m_notes
+typeset -a old_emails old_names extra_replacements path_renames agent_trailers repos reply m_notes
 typeset -A cmap attention   # attention: repo → why, for for_each's list
 new_email="" new_name="" replace_in_files=0 replace_in_paths=0 binary_mentions=stop agent_lines=keep
 rules="" m_total=0 m_detail=""
@@ -224,6 +227,10 @@ write_rules() {
       [[ $e == ?*'==>'* ]] || die "extra_replacements: '$e' is not 'old text==>new text'"
       rule text ${e%%==>*} "${e#*==>}"
     done
+    for e in $path_renames; do
+      [[ $e == ?*'==>'?* ]] || die "path_renames: '$e' is not 'old/path==>new/path'"
+      rule path ${e%%==>*} "${e#*==>}"
+    done
     for e in $agent_trailers; do
       [[ $e == ?*'==>'* ]] || die "agent_trailers: '$e' is not 'agent's name==><agent>:<model ID>' (or 'name==>' to drop it)"
       rule agent ${e%%==>*} "${e#*==>}"
@@ -268,6 +275,18 @@ unmapped_agents() {
   [[ -z $out ]] && return 0
   err "agent_trailers in the settings doesn't map these agents' lines; add them, or 'name==>' to drop them:"
   for l in ${(f)out}; do print -ru2 -- "    '${l#*$'\t'}' ×${l%%$'\t'*}"; done
+  return 1
+}
+
+# path_clashes REPO : fail, listing them, if path_renames would overwrite other
+# files in REPO, before anything is rewritten
+path_clashes() {
+  local out l
+  (( $#path_renames )) || return 0
+  out=$(run_engine clashes $rules $1) || die "could not search ${(D)1}"
+  [[ -z $out ]] && return 0
+  err "path_renames in the settings would overwrite other files; choose another new path:"
+  for l in ${(f)out}; do print -ru2 -- "    $l"; done
   return 1
 }
 
@@ -537,6 +556,13 @@ replace_in_files=0
 # 1 = also rename files and folders whose path contains old text:
 replace_in_paths=0
 
+# Single files to rename in the whole history, as 'old/path==>new/path', each
+# the file's full path from the top of the repo. Capitals count, and nothing
+# else changes: not similar paths, nor mentions of the path in messages or
+# files. Applies to every repo with a file at that path, and doesn't need
+# replace_in_paths=1. For a folder, list each of its files:
+path_renames=( )
+
 # With replace_in_files=1, what to do about old text in binary files, or
 # encoded in a PGP key or certificate, where replacing it could break the file:
 #   stop    = don't push the repo; list the files so you can decide
@@ -772,7 +798,7 @@ rewrite_one() {
     return 0
   fi
   step "found: $m_detail"
-  unmapped_agents $dir || { (( execute )) || rm -rf -- $dir; return 1 }
+  unmapped_agents $dir && path_clashes $dir || { (( execute )) || rm -rf -- $dir; return 1 }
   filter $dir || { err "filter-repo failed"; return 1 }
   measure $dir; after=$m_total
   step "mentions: $before → $after"
@@ -1035,7 +1061,7 @@ rewrite_local_one() {
   skey=$(state_key $r)
   measure $r; before=$m_total
   if (( before == 0 )); then step "nothing old found — nothing to do"; return 0; fi
-  unmapped_agents $r || return 1
+  unmapped_agents $r && path_clashes $r || return 1
   dirty_trees $r
   if (( $#reply )); then
     for wt in $reply; do

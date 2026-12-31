@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Tests for gem_engine.py's handling of agents' lines in commit messages.
+"""Tests for gem_engine.py's agents' lines and path_renames.
 
 The specs in tests/spec/ run git-email-migrate on real repos; these check the
-message rules on their own, line by line, without git.
+rules on their own, without git.
 """
 
 import os
@@ -107,6 +107,61 @@ class Settings(unittest.TestCase):
 
     def test_refuses_another_agent_lines_value(self):
         self.assertIn("agent_lines must be keep or fix", rules("yes").check())
+
+
+class PathRenames(unittest.TestCase):
+    @staticmethod
+    def rules(*renames, **opts):
+        lines = ["set\t%s\t%s" % o for o in opts.items()] + ["name\tOld Name\tNew Name"]
+        lines += ["path\t%s\t%s" % r for r in renames]
+        with tempfile.NamedTemporaryFile("w", suffix=".tsv", delete=False, encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        try:
+            return gem_engine.Rules(f.name)
+        finally:
+            os.unlink(f.name)
+
+    def test_matches_only_the_whole_path_in_the_same_capitals(self):
+        r = self.rules(("a/old.txt", "b/new.txt"))
+        self.assertEqual(r.path(b"a/old.txt"), b"b/new.txt")
+        for p in (b"a/Old.txt", b"a/old.txt.bak", b"x/a/old.txt", b"a/old.txt/x", b"Old Name"):
+            with self.subTest(path=p):
+                self.assertEqual(r.path(p), p)
+
+    def test_wins_over_replace_in_paths(self):
+        r = self.rules(("Old Name/a", "kept/a"), replace_in_paths="1")
+        self.assertEqual((r.path(b"Old Name/a"), r.path(b"Old Name/b")), (b"kept/a", b"New Name/b"))
+
+    def test_refuses_paths_that_cannot_work(self):
+        for old, new in (("/a", "b"), ("a", "b/"), ("a", "../b"), ("a", ".git/b"), ("./a", "b"),
+                         ("a", "b\\c"), ("a", 'b"c'), ("a", "a")):
+            with self.subTest(old=old, new=new):
+                self.assertIn("path_renames", self.rules((old, new)).check() or "")
+
+    def test_refuses_entries_that_conflict(self):
+        for pairs in ((("a", "b"), ("b", "c")), (("a", "b"), ("a", "c")), (("a", "x"), ("b", "x/y"))):
+            with self.subTest(pairs=pairs):
+                self.assertIn("path_renames", self.rules(*pairs).check() or "")
+        self.assertIsNone(self.rules(("a", "x"), ("b", "y/z")).check())
+
+    def test_refuses_a_new_path_replace_in_paths_would_change(self):
+        self.assertIsNone(self.rules(("a", "Old Name")).check())
+        self.assertIn("replace_in_paths", self.rules(("a", "Old Name"), replace_in_paths="1").check())
+
+    def test_changes_patch_headers_and_nothing_else(self):
+        r = self.rules(("a b.txt", "c.txt"), ("jos\u00e9", "n \u00f6"))
+        for old, new in (
+                (b"diff --git a/a b.txt b/a b.txt", b"diff --git a/c.txt b/c.txt"),
+                (b"--- a/a b.txt\t", b"--- a/c.txt\t"),
+                (b"rename from a b.txt", b"rename from c.txt"),
+                (b'diff --git "a/jos\\303\\251" "b/jos\\303\\251"', b'diff --git "a/n \\303\\266" "b/n \\303\\266"'),
+                (b'+++ "b/jos\\303\\251"', b'+++ "b/n \\303\\266"')):
+            with self.subTest(old=old):
+                self.assertEqual(gem_engine.patch_text(r, old), new)
+        for same in (b"--- /dev/null", b"diff --git a/x/a b.txt b/x/a b.txt",
+                     b"--- a/f\n+++ b/f\n@@ -1 +1 @@\n--- a/a b.txt\n+++ b/a b.txt"):
+            with self.subTest(same=same):
+                self.assertEqual(gem_engine.patch_text(r, same), same)
 
 
 if __name__ == "__main__":

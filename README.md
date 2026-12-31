@@ -10,7 +10,7 @@ need packaging of their own get their own repo.
 | Command | What it does | Platforms | Needs |
 | ------- | ------------ | --------- | ----- |
 | `git-stash-backup` | Back up every stash of a repo as a named patch, and restore them as real stashes, optionally through a git-filter-repo commit map. Also `git stash-backup`. | Linux, macOS | zsh, git, tar, xz |
-| `git-email-migrate` | Replace old email addresses and names in the history of all your repos, on every machine, keeping branches, stashes and worktrees. Run the tests on each machine first (Tests below). | Linux, macOS | zsh, git, git-filter-repo, python3 (3.8+), tar, `git-stash-backup` |
+| `git-email-migrate` | Replace old email addresses and names, and rename single files, in the history of all your repos, on every machine, keeping branches, stashes and worktrees. Run the tests on each machine first (Tests below). | Linux, macOS | zsh, git, git-filter-repo, python3 (3.8+), tar, `git-stash-backup` |
 | `git-find-by-remote` | List the git repos in a folder whose remote URLs match (or with `-v`, don't match) a regex. Also `git find-by-remote`. | Linux, macOS | zsh, git, grep |
 | `podman-update` | Update Scoop's podman and replace its WSL machine, unless the machine holds containers, volumes, secrets or images built locally. `-WhatIf` only says what it would do. | Windows | PowerShell 7.4+, Scoop, podman from Scoop |
 
@@ -125,7 +125,7 @@ just test                            # this checkout (in the dev shell)
 SCRIPTS_BIN=~/.local/bin just test   # an installed copy
 just check                           # nix flake check: build the package, run the specs against it
 just test-manage                     # manage.py's own tests; also on Windows
-just test-engine                     # gem_engine.py's message rules, without git
+just test-engine                     # gem_engine.py's message and path rules, without git
 just test-pwsh                       # the PowerShell tools' tests; also on Windows
 ```
 

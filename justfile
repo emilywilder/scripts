@@ -10,19 +10,19 @@ python := if os_family() == "windows" { "py -3" } else { "python3" }
 default:
     @just --list
 
-# List the tools with their helper files and specs, and each file's language.
+# List the tools with their files, languages and platforms.
 list:
-    @./list.zsh
+    @{{python}} manage.py list
 
-# Copy the tools into $XDG_BIN_HOME (or -d DIR), e.g. `just install -n`.
+# Copy this platform's tools into $XDG_BIN_HOME (or -d DIR), e.g. `just install -n`.
 [group("install")]
 install *ARGS:
-    ./install.zsh {{ARGS}}
+    {{python}} manage.py install {{ARGS}}
 
 # Remove the copies `just install` made; -f also removes edited ones.
 [group("install")]
 uninstall *ARGS:
-    ./install.zsh -u {{ARGS}}
+    {{python}} manage.py uninstall {{ARGS}}
 
 # Run the installer's tests, e.g. `just test-manage -v`.
 [group("tests")]

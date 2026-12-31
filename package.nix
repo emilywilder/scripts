@@ -40,8 +40,12 @@ stdenvNoCC.mkDerivation {
     fileset = lib.fileset.unions [
       ./bin
       ./lib
+      ./manage.py
     ];
   };
+
+  # runs manage.py
+  nativeBuildInputs = [ python3 ];
 
   # for patchShebangs
   buildInputs = [
@@ -52,13 +56,11 @@ stdenvNoCC.mkDerivation {
   dontConfigure = true;
   dontBuild = true;
 
-  # The same layout install.zsh makes: bin/<tool> and lib/<tool>/
+  # Only the tools for this platform. The warning that $out/bin isn't on PATH
+  # doesn't matter here.
   installPhase = ''
     runHook preInstall
-    install -Dm755 -t $out/bin bin/*
-    mkdir -p $out/lib
-    cp -r lib/. $out/lib/
-    find $out/lib -type f -exec chmod 644 {} +
+    python3 manage.py install -d $out/bin
     runHook postInstall
   '';
 

@@ -11,3 +11,6 @@ paths:
 - Use `make_temp` from `spec_helper.sh` for each fixture. It sets a throwaway
   `GIT_CONFIG_GLOBAL`, so the user's signing, hooks and aliases never apply.
 - Use `file://` remotes, never GitHub: the flake check has no network.
+- `test_manage.py` tests `manage.py` with `unittest`, because ShellSpec doesn't
+  run on Windows. It passes the platform in, so every platform's rules are
+  tested everywhere; skip a test only when it needs the real platform.

@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Standalone command-line tools, installed by copying (`install.zsh`) or as one
+Standalone command-line tools, installed by copying (`manage.py`) or as one
 Nix package (`package.nix`, used by nixfiles through `overlays.default`).
 README.md covers what each tool does and how to install and test them; this
 file covers how to change them.
@@ -10,7 +10,7 @@ live in `.claude/rules/` and load only when you work on files they cover:
 
 | Rule | Loads for |
 | --- | --- |
-| `tools.md` | `bin/`, `lib/`, `install.zsh`: writing or changing a tool |
+| `tools.md` | `bin/`, `lib/`, `manage.py`: writing or changing a tool |
 | `specs.md` | `tests/`: writing and running specs |
 | `nix.md` | `package.nix`, `flake.nix`, `flake.lock`: packaging |
 | `git-email-migrate.md` | `git-email-migrate`, its engine and its specs |
@@ -26,7 +26,8 @@ live in `.claude/rules/` and load only when you work on files they cover:
 ## Before committing
 
 - Run `just test` (ShellSpec in the dev shell) and `just check`
-  (`nix flake check`: builds the package and runs the specs against it).
+  (`nix flake check`: builds the package, runs the specs against it, and runs
+  the `manage.py` tests). Both need Nix; `just test-manage` works on Windows.
 - When a tool's commands, file names or install steps change, say so: the
   README, and for some tools a runbook, need updating too.
 

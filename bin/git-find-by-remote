@@ -1,4 +1,5 @@
 #!/usr/bin/env zsh
+# platforms: linux macos
 
 # Find git repositories among the immediate child directories of a directory
 # (hidden ones included) by matching their remote URLs against an extended

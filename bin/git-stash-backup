@@ -1,4 +1,6 @@
 #!/usr/bin/env zsh
+# platforms: linux macos
+#
 # git-stash-backup — back up every git stash as its own named patch,
 # and restore stashes from a backup directory made by this script.
 #

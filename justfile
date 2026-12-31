@@ -1,6 +1,10 @@
 #!/usr/bin/env just --justfile
 
 set shell := ["zsh", "-cu"]
+set windows-shell := ["pwsh", "-NoLogo", "-NoProfile", "-Command"]
+
+# On Windows, python3 can be the Microsoft Store's placeholder
+python := if os_family() == "windows" { "py -3" } else { "python3" }
 
 [private]
 default:
@@ -20,12 +24,19 @@ install *ARGS:
 uninstall *ARGS:
     ./install.zsh -u {{ARGS}}
 
+# Run the installer's tests, e.g. `just test-manage -v`.
+[group("tests")]
+test-manage *ARGS:
+    {{python}} tests/test_manage.py {{ARGS}}
+
 # Run the specs against this checkout, e.g. `SCRIPTS_BIN=~/.local/bin just test`.
 [group("tests")]
+[unix]
 test *ARGS:
     nix develop -c shellspec -c tests {{ARGS}}
 
-# Build the package and run the specs against it.
+# Build the package, run the specs against it, and run the installer's tests.
 [group("tests")]
+[unix]
 check:
     nix flake check

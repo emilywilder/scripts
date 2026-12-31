@@ -50,6 +50,27 @@
               SCRIPTS_BIN=${scriptsFor pkgs}/bin shellspec -c tests --no-color
               touch $out
             '';
+
+        # The installer's tests, including that every tool names its platforms
+        manage =
+          pkgs.runCommand "scripts-manage-tests"
+            {
+              src = nixpkgs.lib.fileset.toSource {
+                root = ./.;
+                fileset = nixpkgs.lib.fileset.unions [
+                  ./bin
+                  ./lib
+                  ./manage.py
+                  ./tests
+                ];
+              };
+              nativeBuildInputs = [ pkgs.python3 ];
+            }
+            ''
+              export HOME=$TMPDIR
+              python3 $src/tests/test_manage.py
+              touch $out
+            '';
       });
 
       devShells = forAllSystems (pkgs: {

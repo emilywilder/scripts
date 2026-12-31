@@ -1,4 +1,6 @@
 #!/usr/bin/env zsh
+# platforms: linux macos
+#
 # git-email-migrate — replace old email addresses and names with new ones
 # across all your git repos and machines, keeping branches and stashes.
 #

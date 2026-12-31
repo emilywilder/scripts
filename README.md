@@ -16,8 +16,8 @@ need packaging of their own get their own repo.
 
 Every command prints its usage with `-h`, and most do with no arguments too
 (`podman-update` starts the update); the comment at the top of each file has
-the details. In a checkout, `just list` shows each tool with its helper files
-and specs, the language of each file, and the platforms the tool runs on.
+the details. In a checkout, `just list` shows the tools that run on this
+platform and whether they are [installed](#without-nix).
 
 Git also runs the tools whose names start with `git-` as subcommands, once they
 are on your `PATH`: `git stash-backup restore …`.
@@ -62,10 +62,24 @@ pulling to update them.
 ```
 manage.py install [-n] [-d DIR] [NAME...]         install or update
 manage.py uninstall [-f] [-n] [-d DIR] [NAME...]  remove the installed copies
-manage.py list                                    list the tools
+manage.py list [--all] [--files] [-d DIR]         list the tools and their status
   -d DIR  bin folder        -n  dry run        NAME  only these tools
   -f      also remove copies you've edited
+  --all   include tools for other platforms
+  --files show each tool's helper files and specs
 ```
+
+`list` compares the copies in the bin folder with this checkout:
+
+| Status | Meaning |
+| ------ | ------- |
+| `installed` | The same as this checkout. |
+| `differs` | Not the same: older, newer, edited, a symlink, or missing a file. `install` replaces it. |
+| `installed elsewhere` | Not in the bin folder, but another folder on `PATH` has a command with this name, such as the Nix package's. It isn't compared. |
+| `not installed` | Not in the bin folder or on `PATH`. |
+| `unsupported` | Doesn't run on this platform (only with `--all`). |
+
+It uses color in a terminal, unless `NO_COLOR` is set.
 
 It warns when the folder isn't on your `PATH`, or when another copy of a tool
 comes earlier on `PATH` and would run instead.

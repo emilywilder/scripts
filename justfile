@@ -10,9 +10,9 @@ python := if os_family() == "windows" { "py -3" } else { "python3" }
 default:
     @just --list
 
-# List the tools with their files, languages and platforms.
-list:
-    @{{python}} manage.py list
+# List this platform's tools and whether they are installed, e.g. `just list --all`.
+list *ARGS:
+    @{{python}} manage.py list {{ARGS}}
 
 # Copy this platform's tools into $XDG_BIN_HOME (or -d DIR), e.g. `just install -n`.
 [group("install")]

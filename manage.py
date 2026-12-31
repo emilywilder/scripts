@@ -28,6 +28,7 @@ HEADER_LINES = 20
 HAS_MODES = os.name != "nt"
 # How a Windows launcher runs a tool, by the tool's language
 WINDOWS_COMMANDS = {"python": "py -3", "pwsh": "pwsh -NoProfile -File"}
+GREY, GREEN, YELLOW, RESET = "\033[90m", "\033[32m", "\033[33m", "\033[0m"
 
 
 class Error(Exception):
@@ -99,6 +100,10 @@ class Tool:
         self.specs = sorted(
             [*specs.glob(f"{spec}_spec.sh"), *specs.glob(f"{spec}_*_spec.sh")]
         )
+
+    def command(self, platform):
+        """What to type to run the tool."""
+        return self.name if platform == "windows" else self.path.name
 
     def launcher(self):
         """The contents of the Windows launcher, or None if there can't be one."""
@@ -194,9 +199,13 @@ def find_command(folder, name, platform):
     return None
 
 
+def path_folders():
+    return [folder for folder in os.environ.get("PATH", "").split(os.pathsep) if folder]
+
+
 def check_path(tools, bindir, platform):
     """Warn if the shell won't find the installed copies."""
-    folders = [folder for folder in os.environ.get("PATH", "").split(os.pathsep) if folder]
+    folders = path_folders()
     position = next(
         (i for i, folder in enumerate(folders) if same_folder(folder, bindir)), None
     )
@@ -204,9 +213,8 @@ def check_path(tools, bindir, platform):
         warn(f"{shown(bindir)} is not on your PATH")
         return
     for tool in tools:
-        command = tool.name if platform == "windows" else tool.path.name
         for folder in folders[:position]:
-            found = find_command(folder, command, platform)
+            found = find_command(folder, tool.command(platform), platform)
             if found:
                 warn(
                     f"{tool.name}: {shown(found)} comes first on PATH,"
@@ -282,16 +290,93 @@ def uninstall(tools, args, platform):
         print("(dry run: nothing changed)")
 
 
-def list_tools(tools, repo):
-    rows = [("TOOL", "LANGUAGE", "PLATFORMS")]
-    for tool in tools.values():
-        rows.append((tool.name, tool.language, " ".join(tool.platforms)))
-        for file in [*tool.helpers, *tool.specs]:
-            rows.append((f"  {file.relative_to(repo).as_posix()}", language(file), ""))
-    widths = [max(len(row[column]) for row in rows) for column in (0, 1)]
-    for name, lang, platforms in rows:
-        print(f"{name:{widths[0]}}  {lang:{widths[1]}}  {platforms}".rstrip())
+def enable_windows_colors():
+    """Have the Windows console read color codes; False if it can't."""
+    import ctypes
+    from ctypes import wintypes
 
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+    kernel32.GetStdHandle.restype = wintypes.HANDLE
+    kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.LPDWORD]
+    kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    stdout = kernel32.GetStdHandle(-11 & 0xFFFFFFFF)  # STD_OUTPUT_HANDLE
+    mode = wintypes.DWORD()
+    if not kernel32.GetConsoleMode(stdout, ctypes.byref(mode)):
+        return False
+    # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    return bool(kernel32.SetConsoleMode(stdout, mode.value | 0x0004))
+
+
+def supports_color():
+    """Whether stdout is a terminal that shows colors, and the user wants them."""
+    if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
+        return False
+    if os.name == "nt":
+        return os.environ.get("TERM") != "dumb" and enable_windows_colors()
+    return os.environ.get("TERM", "dumb") != "dumb"
+
+
+def status(tool, bindir, platform):
+    """Whether a tool is installed, and the same as in this checkout."""
+    if platform not in tool.platforms:
+        return "unsupported"
+    files = tool.files(bindir, platform)
+    _, command, _ = files[0]
+    if not command.exists() and not command.is_symlink():
+        for folder in path_folders():
+            if same_folder(folder, bindir):
+                continue
+            if find_command(folder, tool.command(platform), platform):
+                return "installed elsewhere"
+        return "not installed"
+    for contents, destination, mode in files:
+        # Install replaces symlinks, so one is never up to date
+        if destination.is_symlink() or not destination.exists():
+            return "differs"
+        if not is_current(contents, destination, mode):
+            return "differs"
+    return "installed"
+
+
+def list_tools(tools, args, repo, platform):
+    # This platform's tools first
+    chosen = sorted(tools.values(), key=lambda tool: platform not in tool.platforms)
+    hidden = 0
+    if not args.all:
+        chosen = [tool for tool in chosen if platform in tool.platforms]
+        hidden = len(tools) - len(chosen)
+    rows = [("TOOL", "STATUS", "LANGUAGE", "PLATFORMS")]
+    for tool in chosen:
+        state = status(tool, args.dir, platform)
+        rows.append((tool.name, state, tool.language, " ".join(tool.platforms)))
+        if args.files:
+            for file in [*tool.helpers, *tool.specs]:
+                name = f"  {file.relative_to(repo).as_posix()}"
+                rows.append((name, "", language(file), ""))
+    if chosen:
+        print_table(rows)
+    else:
+        print(f"No tools here run on {platform}.")
+    if hidden:
+        tools_are, them = ("1 tool", "it") if hidden == 1 else (f"{hidden} tools", "them")
+        print(f"\n{tools_are} for other platforms not shown (--all to include {them})")
+
+
+def print_table(rows):
+    """Print the rows of a list, the first being the header."""
+    use_color = supports_color()
+    widths = [max(len(row[column]) for row in rows) for column in range(3)]
+    for number, row in enumerate(rows):
+        cells = [f"{cell:{width}}" for cell, width in zip(row, widths)] + [row[3]]
+        state = row[1]
+        color = {"installed": GREEN, "differs": YELLOW}.get(state)
+        if use_color and color:
+            cells[1] = cells[1].replace(state, f"{color}{state}{RESET}")
+        line = "  ".join(cells).rstrip()
+        if use_color and (number == 0 or state == "unsupported"):
+            line = f"{GREY}{line}{RESET}"
+        print(line)
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(
@@ -299,16 +384,17 @@ def parse_args(argv):
     )
     commands = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
 
-    shared = argparse.ArgumentParser(add_help=False)
-    shared.add_argument(
-        "-n", "--dry-run", action="store_true", help="show what would change, change nothing"
-    )
-    shared.add_argument(
+    folder = argparse.ArgumentParser(add_help=False)
+    folder.add_argument(
         "-d",
         "--dir",
         default=default_bindir(),
         help="bin folder (default: $XDG_BIN_HOME, else ~/.local/bin); a tool's"
         " helper files go to DIR/../lib/<tool>/",
+    )
+    shared = argparse.ArgumentParser(add_help=False, parents=[folder])
+    shared.add_argument(
+        "-n", "--dry-run", action="store_true", help="show what would change, change nothing"
     )
     shared.add_argument("names", nargs="*", metavar="NAME", help="only these tools")
 
@@ -322,13 +408,18 @@ def parse_args(argv):
         action="store_true",
         help="also remove copies that differ from this checkout",
     )
-    commands.add_parser(
-        "list", help="list the tools with their files, languages and platforms"
+    listing = commands.add_parser(
+        "list", parents=[folder], help="list the tools and whether they are installed"
+    )
+    listing.add_argument(
+        "--all", action="store_true", help="include tools for other platforms"
+    )
+    listing.add_argument(
+        "--files", action="store_true", help="show each tool's helper files and specs"
     )
 
     args = parser.parse_args(argv)
-    if args.command != "list":
-        args.dir = Path(os.path.abspath(os.path.expanduser(args.dir)))
+    args.dir = Path(os.path.abspath(os.path.expanduser(args.dir)))
     return args
 
 
@@ -342,7 +433,7 @@ def main(argv=None, repo=REPO, platform=None):
         elif args.command == "uninstall":
             uninstall(tools, args, platform)
         else:
-            list_tools(tools, repo)
+            list_tools(tools, args, repo, platform)
     except (Error, OSError) as error:
         print(f"manage.py: {error}", file=sys.stderr)
         return 1

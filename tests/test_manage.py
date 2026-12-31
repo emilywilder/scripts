@@ -9,6 +9,7 @@ a Unix host.
 import contextlib
 import io
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -249,21 +250,131 @@ class UninstallTest(ManageTest):
 
 
 class ListTest(ManageTest):
-    def test_lists_tools_files_languages_and_platforms(self):
-        status, out, _ = self.run_manage("list")
-        self.assertEqual(status, 0)
+    def rows(self, *args, platform="linux"):
+        """The words of each line of the list."""
+        out = self.manage("list", *args, platform=platform)
+        self.assertNotIn("\033", out)
+        return [line.split() for line in out.splitlines()]
+
+    def status(self, name, platform="linux"):
+        """The status column of one tool."""
+        out = self.manage("list", "--all", platform=platform)
+        start = out.index("STATUS")
+        end = out.index("LANGUAGE")
+        for line in out.splitlines():
+            if line.split()[0] == name:
+                return line[start:end].strip()
+        return None
+
+    def test_shows_only_this_platforms_tools(self):
+        header = ["TOOL", "STATUS", "LANGUAGE", "PLATFORMS"]
+        any_tool = ["any-tool", "not", "installed", "python", "linux", "macos", "windows"]
+        unix_tool = ["unix-tool", "not", "installed", "zsh", "linux", "macos"]
+        win_tool = ["win-tool", "not", "installed", "pwsh", "windows"]
+        footer = "1 tool for other platforms not shown (--all to include it)".split()
+        self.assertEqual(self.rows(), [header, any_tool, unix_tool, [], footer])
         self.assertEqual(
-            [line.split() for line in out.splitlines()],
+            self.rows(platform="windows"), [header, any_tool, win_tool, [], footer]
+        )
+
+    def test_all_puts_unsupported_tools_last(self):
+        rows = self.rows("--all", platform="windows")
+        self.assertEqual([row[0] for row in rows], ["TOOL", "any-tool", "win-tool", "unix-tool"])
+        self.assertEqual(rows[3], ["unix-tool", "unsupported", "zsh", "linux", "macos"])
+
+    def test_files(self):
+        self.assertEqual(
+            self.rows("--files")[2:5],
             [
-                ["TOOL", "LANGUAGE", "PLATFORMS"],
-                ["any-tool", "python", "linux", "macos", "windows"],
                 ["lib/any-tool/sub/helper.py", "python"],
                 ["tests/spec/any_tool_more_spec.sh", "shellspec"],
                 ["tests/spec/any_tool_spec.sh", "shellspec"],
-                ["unix-tool", "zsh", "linux", "macos"],
-                ["win-tool", "pwsh", "windows"],
             ],
         )
+
+    def test_no_tools_for_this_platform(self):
+        for name in ("any-tool", "win-tool.ps1"):
+            (self.repo / "bin" / name).unlink()
+        self.write("bin/other-tool", ZSH_TOOL)
+        self.assertEqual(
+            self.manage("list", platform="windows"),
+            "No tools here run on windows.\n\n"
+            "2 tools for other platforms not shown (--all to include them)\n",
+        )
+
+    def test_status_of_the_installed_copy(self):
+        for platform in ("linux", "windows"):
+            with self.subTest(platform):
+                self.assertEqual(self.status("any-tool", platform), "not installed")
+                self.manage("install", platform=platform)
+                self.assertEqual(self.status("any-tool", platform), "installed")
+                (self.bin / "any-tool").write_text("edited")
+                self.assertEqual(self.status("any-tool", platform), "differs")
+                self.manage("uninstall", "-f", platform=platform)
+
+    def test_status_covers_helpers_and_launchers(self):
+        for name in ("lib/any-tool/sub/helper.py", "bin/any-tool.cmd"):
+            with self.subTest(name):
+                self.manage("install", platform="windows")
+                self.assertEqual(self.status("any-tool", "windows"), "installed")
+                (self.temp / "home" / name).unlink()
+                self.assertEqual(self.status("any-tool", "windows"), "differs")
+
+    def test_status_of_a_copy_elsewhere_on_path(self):
+        for platform, name in (("linux", "any-tool"), ("windows", "any-tool.CMD")):
+            with self.subTest(platform):
+                other = self.temp / platform
+                other.mkdir()
+                (other / name).write_text("")
+                (other / name).chmod(0o755)
+                self.set_path(self.bin, other)
+                self.assertEqual(self.status("any-tool", platform), "installed elsewhere")
+                self.manage("install", platform=platform)
+                self.assertEqual(self.status("any-tool", platform), "installed")
+                self.manage("uninstall", platform=platform)
+
+    @unittest.skipIf(ON_WINDOWS, "symlinks need extra rights on Windows")
+    def test_status_of_a_symlink(self):
+        self.bin.mkdir(parents=True)
+        # The same contents and mode as an installed copy, so only the link differs
+        target = self.repo / "bin" / "unix-tool"
+        target.chmod(0o755)
+        (self.bin / "unix-tool").symlink_to(target)
+        self.assertEqual(self.status("unix-tool"), "differs")
+
+    def test_colors(self):
+        self.manage("install")
+        (self.bin / "unix-tool").write_text("edited")
+        self.write("bin/zz-tool", ZSH_TOOL)
+        plain = self.manage("list", "--all", "--files")
+        with mock.patch.object(manage, "supports_color", return_value=True):
+            out = self.manage("list", "--all", "--files")
+        # The columns still line up
+        self.assertEqual(re.sub(r"\033\[\d+m", "", out), plain)
+        lines = {line.split()[0]: line for line in out.splitlines()}
+        plain_lines = plain.splitlines()
+        self.assertEqual(out.splitlines()[0], f"\033[90m{plain_lines[0]}\033[0m")
+        self.assertEqual(out.splitlines()[-1], f"\033[90m{plain_lines[-1]}\033[0m")
+        self.assertIn("  \033[32minstalled\033[0m ", lines["any-tool"])
+        self.assertIn("  \033[33mdiffers\033[0m ", lines["unix-tool"])
+        self.assertIn("  not installed ", lines["zz-tool"])
+        self.assertEqual(out.count("\033"), 8)
+    def test_when_colors_are_used(self):
+        for terminal, env, expected in (
+            (True, {"TERM": "xterm"}, True),
+            (True, {"TERM": "xterm", "NO_COLOR": ""}, True),
+            (True, {"TERM": "xterm", "NO_COLOR": "1"}, False),
+            (True, {"TERM": "dumb"}, False),
+            (True, {}, ON_WINDOWS),  # Windows terminals don't set TERM
+            (False, {"TERM": "xterm"}, False),
+        ):
+            with self.subTest(terminal=terminal, env=env):
+                with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                    manage, "enable_windows_colors", return_value=True
+                ), mock.patch.object(manage.sys, "stdout") as stdout:
+                    stdout.isatty.return_value = terminal
+                    result = manage.supports_color()
+                self.assertEqual(result, expected)
 
 
 class DeclarationTest(ManageTest):

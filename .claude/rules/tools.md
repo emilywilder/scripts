@@ -24,8 +24,9 @@ paths:
   `--help`.
 - A new runtime dependency goes in `runtimeDeps` in `package.nix` and in the
   "Needs" column of the README table.
-- A new tool gets a row in the README table and a spec in `tests/spec/`. The
-  installer picks up everything in `bin/` and `lib/` by itself.
+- A new tool gets a row in the README table and a spec in `tests/spec/`, or
+  Pester tests in `tests/` if it's PowerShell. The installer picks up
+  everything in `bin/` and `lib/` by itself.
 - `manage.py` uses only the standard library and supports Python 3.8 and newer.
 - Keep tests out of the tools: no built-in `selftest` commands. Rehearsals and
   checks live in the specs.

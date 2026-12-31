@@ -28,6 +28,7 @@ live in `.claude/rules/` and load only when you work on files they cover:
 - Run `just test` (ShellSpec in the dev shell) and `just check`
   (`nix flake check`: builds the package, runs the specs against it, and runs
   the `manage.py` tests). Both need Nix; `just test-manage` works on Windows.
+- For a PowerShell tool, also run `just test-pwsh`, which neither covers.
 - When a tool's commands, file names or install steps change, say so: the
   README, and for some tools a runbook, need updating too.
 

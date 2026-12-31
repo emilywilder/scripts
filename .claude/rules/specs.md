@@ -14,3 +14,6 @@ paths:
 - `test_manage.py` tests `manage.py` with `unittest`, because ShellSpec doesn't
   run on Windows. It passes the platform in, so every platform's rules are
   tested everywhere; skip a test only when it needs the real platform.
+- A PowerShell tool gets Pester tests in `tests/<tool>.Tests.ps1` instead of a
+  spec. Fake the programs it runs with functions of the same name, so the tests
+  run on any platform.

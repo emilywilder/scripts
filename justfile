@@ -29,6 +29,11 @@ uninstall *ARGS:
 test-manage *ARGS:
     {{python}} tests/test_manage.py {{ARGS}}
 
+# Run the PowerShell tools' tests against this checkout, or $SCRIPTS_BIN.
+[group("tests")]
+test-pwsh:
+    pwsh -NoProfile -Command 'Invoke-Pester -Configuration @{ Run = @{ Path = "tests"; Exit = $true } }'
+
 # Run the specs against this checkout, e.g. `SCRIPTS_BIN=~/.local/bin just test`.
 [group("tests")]
 [unix]

@@ -6,6 +6,7 @@ next to itself.
 
     gem_engine.py check   RULES                 validate the settings
     gem_engine.py count   RULES REPO            mentions left, for the zsh script
+    gem_engine.py agents  RULES REPO            agents' lines agent_trailers doesn't map
     gem_engine.py patches RULES SRC DST         apply the rules to stash patches
     gem_engine.py scan    RULES [options] REPO  readable report of what is there,
                                                 or with --list, one line per identity
@@ -75,16 +76,51 @@ class Matcher:
         return any(self.find(data, e) for e in encs)
 
 
+# ----------------------------------------------------------- agents' lines ----
+# The lines coding agents add to commit messages unless told not to. They match
+# what dotfiles' git/.config/git/hooks/ai-attribution.py rejects; keep the two
+# in step.
+_AGENT_EMAILS = (
+    rb"[^<>]*@anthropic\.com|[^<>]*@openai\.com|[^<>]*@cursor\.com|[^<>]*@aider\.chat"
+    rb"|copilot@github\.com|[^<>]*\+copilot@users\.noreply\.github\.com"
+)
+_AGENT_NAMES = (
+    rb"claude(?: (?:code|opus|sonnet|haiku|fable)\b[^<]*)?|(?:github )?copilot|codex|cursor(?: agent)?"
+    rb"|gemini(?: cli)?|opencode|aider\b[^<]*"
+)
+_CO_AUTHOR = re.compile(
+    rb"co-authored-by:\s*(?:(?P<who>[^<]*?)\s*<(?:" + _AGENT_EMAILS + rb")>.*"
+    rb"|(?P<name>" + _AGENT_NAMES + rb")\s*(?:<.*)?)", re.I)
+_AGENT_DROP = re.compile(
+    rb"claude-session:.*"
+    rb"|(?:\W*\s)?generated (?:with|by) \[?(?:claude|codex|copilot|github copilot|cursor|gemini)\b.*"
+    rb"|made[- ]with:? \[?cursor\b.*", re.I)
+# What agent_trailers maps a name to: <agent>:<exact model ID>, with a digit in the ID
+ASSISTED_BY = re.compile(r"[a-z0-9-]+:(?=\S*\d)[A-Za-z0-9][A-Za-z0-9._/-]*")
+
+
+def agent_name(line):
+    """The agent a co-author line names, or None if it's a person or another line."""
+    m = _CO_AUTHOR.fullmatch(line.rstrip(b" \t\r"))
+    if not m:
+        return None
+    return (m["who"] if m["who"] is not None else m["name"]).strip()
+
+
 class Rules:
     def __init__(self, path):
         self.opts = {"replace_in_files": "0", "replace_in_paths": "0",
-                     "binary_mentions": "stop", "new_name": "", "new_email": ""}
+                     "binary_mentions": "stop", "new_name": "", "new_email": "",
+                     "agent_lines": "keep"}
         self.rules = []
+        self.agent_map = {}                 # lower-case agent name -> b"agent:model", or b"" to drop
         with open(path, encoding="utf-8") as f:
             for line in f:
                 kind, a, b = line.rstrip("\n").split("\t")
                 if kind == "set":
                     self.opts[a] = b
+                elif kind == "agent":
+                    self.agent_map[a.lower().encode()] = b.encode()
                 else:
                     self.rules.append((kind, a, b))
                     if kind == "email":     # as written in URLs
@@ -92,6 +128,7 @@ class Rules:
         self.in_files = self.opts["replace_in_files"] == "1"
         self.in_paths = self.opts["replace_in_paths"] == "1"
         self.binary = self.opts["binary_mentions"]
+        self.fix_agents = self.opts["agent_lines"] == "fix"
         self.new_name = self.opts["new_name"].encode()
         self.emails = {o.lower().encode(): n.encode() for k, o, n in self.rules if k == "email"}
         self.all = Matcher(self.rules)
@@ -104,6 +141,14 @@ class Rules:
         for key in ("replace_in_files", "replace_in_paths"):
             if self.opts[key] not in ("0", "1"):
                 return key + " must be 0 or 1"
+        if self.opts["agent_lines"] not in ("keep", "fix"):
+            return "agent_lines must be keep or fix"
+        if self.agent_map and not self.fix_agents:
+            return "agent_trailers is set but agent_lines is keep: set agent_lines=fix"
+        for name, to in self.agent_map.items():
+            if to and not ASSISTED_BY.fullmatch(to.decode()):
+                return ("agent_trailers: '%s' isn't <agent>:<exact model ID>, such as "
+                        "claude-code:claude-opus-5-5" % to.decode())
         news = [n for _, _, n in self.rules] + [self.opts["new_name"], self.opts["new_email"]]
         for n in news:
             if self.all.find(n.encode()):
@@ -118,7 +163,39 @@ class Rules:
         return self.all.sub(name), self.addr.sub(email)
 
     def message(self, data):
-        return self.all.sub(data)
+        return self.all.sub(self.agents(data)[0])
+
+    def agents(self, data):
+        """(message with agents' lines fixed, names of the agents it couldn't map).
+
+        With agent_lines=fix, each co-author line for an agent becomes the
+        Assisted-by line agent_trailers gives it, or goes if that is empty, and
+        session links and "Generated with" lines go. Lines for unmapped agents
+        stay and are listed. Only whole lines change, wherever they are.
+        """
+        if not self.fix_agents:
+            return data, []
+        out, unmapped, changed = [], [], False
+        for line in data.split(b"\n"):
+            who = agent_name(line)
+            if who is not None:
+                to = self.agent_map.get(who.lower())
+                if to is None:
+                    if who.decode("utf-8", "replace") not in unmapped:      # once a message
+                        unmapped.append(who.decode("utf-8", "replace"))
+                    out.append(line)
+                    continue
+                changed = True
+                if to and b"Assisted-by: " + to not in out:     # one line per model
+                    out.append(b"Assisted-by: " + to)
+            elif _AGENT_DROP.fullmatch(line.rstrip(b" \t\r")):
+                changed = True
+            else:
+                out.append(line)
+        if not changed:
+            return data, unmapped
+        new = re.sub(rb"\n(?:[ \t]*\n){2,}", b"\n\n", b"\n".join(out)).strip(b"\n")
+        return new + (b"\n" if data.endswith(b"\n") else b""), unmapped
 
     def blob(self, data):
         enc = blob_kind(data)
@@ -285,8 +362,8 @@ def plural(n, one, many=None):
 
 def cmd_count(rules, repo):
     """Line 1: mentions that count. Line 2: what they are. Then one note a line."""
-    people = msgs = files = stuck = embedded = 0
-    stuck_ids = {}
+    people = msgs = files = stuck = embedded = agent_msgs = 0
+    stuck_ids, unmapped = {}, collections.Counter()
     for oid, typ, data in objects(repo, ("commit", "tag", "blob")):
         if typ == "blob":
             new = rules.blob(data)
@@ -306,13 +383,20 @@ def cmd_count(rules, repo):
             new = rules.message(msg)
             msgs += new != msg
             embedded += rules.loose.find(new)
+            left = rules.agents(new)[1]
+            agent_msgs += bool(left)
+            unmapped.update(left)
     added, paths = history(repo)
     npaths = sum(rules.all.find(p) for p in paths)
     nrefs = [r.decode() for r in ref_names(repo) if rules.all.find(r)]
 
-    total = people + msgs
+    total = people + msgs + agent_msgs
     detail = [plural(people, "author/committer/tagger field"), plural(msgs, "message")]
     notes = []
+    if agent_msgs:
+        detail.append(plural(agent_msgs, "message") + " with an agent agent_trailers doesn't map")
+        notes.append("add to agent_trailers: " +
+                     ", ".join("'%s' (×%d)" % (clean(n), c) for n, c in by_count(unmapped)))
     if rules.in_files:
         total += files
         detail.append(plural(files, "file version"))
@@ -344,6 +428,20 @@ def cmd_count(rules, repo):
     print(", ".join(detail))
     for n in notes:
         print(n)
+
+
+def by_count(counter):
+    """Most first, then by name, so the order doesn't change between runs."""
+    return sorted(counter.items(), key=lambda x: (-x[1], x[0]))
+
+
+def cmd_agents(rules, repo):
+    """The agents whose lines agent_trailers doesn't map, one 'count<TAB>name' a line."""
+    unmapped = collections.Counter()
+    for _, _, data in objects(repo, ("commit", "tag")):
+        unmapped.update(rules.agents(parse(data)[1])[1])
+    for name, n in by_count(unmapped):
+        print(n, clean(name), sep="\t")
 
 
 # ---------------------------------------------------------------- patches ----
@@ -511,6 +609,7 @@ def cmd_scan(rules, a):
     emails, names = {}, {}
     lookalikes = collections.Counter()
     candidates, packed = set(), collections.defaultdict(set)
+    agent_lines = collections.Counter()     # (agent's name, or the dropped line's kind) -> messages
 
     tips = collections.defaultdict(set)     # blob -> branches whose newest commit has it
     heads = b"" if a.list else git(repo, "for-each-ref", "--format=%(objectname) %(refname:short) %(symref)",
@@ -559,6 +658,12 @@ def cmd_scan(rules, a):
     for oid, typ, data in objects(repo, ("commit", "tag", "blob")):
         if typ != "blob":
             who, msg = parse(data)
+            for line in set(msg.split(b"\n")):
+                name = agent_name(line)
+                if name is not None:
+                    agent_lines["co-author", name.decode("utf-8", "replace")] += 1
+                elif _AGENT_DROP.fullmatch(line.rstrip(b" \t\r")):
+                    agent_lines["other", line.split(b":")[0][:40].decode("utf-8", "replace").strip()] += 1
             day = time.strftime("%Y-%m-%d", time.gmtime(who[-1][3])) if who else ""
             meta = (oid[:7], day, clean(msg.split(b"\n")[0])[:60])
             for role, name, email, t in who:
@@ -744,6 +849,22 @@ def cmd_scan(rules, a):
         for k, i in sorted(rows, key=lambda x: (x[0] not in mine, not x[1].roles, -x[1].total(), x[0])):
             show(i, is_mail)
 
+    if agent_lines and not a.list:
+        print("\nAGENTS' LINES  (messages with each; agent_lines=%s)" % rules.opts["agent_lines"])
+        for (kind, name), n in sorted(agent_lines.items(), key=lambda x: -x[1]):
+            if kind == "other":
+                what = "removed" if rules.fix_agents else "stays"
+                print("  %s ×%d   %s" % (clean(name), n, what))
+                continue
+            to = rules.agent_map.get(name.lower().encode())
+            if not rules.fix_agents:
+                what = "stays"
+            elif to is None:
+                what = "NOT MAPPED: add it to agent_trailers"
+            else:
+                what = "→ Assisted-by: " + to.decode() if to else "removed"
+            print("  Co-authored-by: %s ×%d   %s" % (clean(name), n, what))
+
     every = re.compile(b"|".join([_core("name", t, "utf-8") for _, t, _ in finders] +
                                  [re.escape(e.encode()) for e in emails]) or rb"(?!)", re.I)
     for title, found in (("FILE PATHS", sorted(p for p in paths if every.search(p))),
@@ -774,7 +895,7 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     p = argparse.ArgumentParser(prog="gem_engine.py")
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name, args in (("check", ()), ("count", ("repo",)), ("patches", ("src", "dst")), ("scan", ("repo",))):
+    for name, args in (("check", ()), ("count", ("repo",)), ("agents", ("repo",)), ("patches", ("src", "dst")), ("scan", ("repo",))):
         s = sub.add_parser(name)
         s.add_argument("rules")
         for x in args:
@@ -793,6 +914,8 @@ def main():
         sys.exit("gem_engine: " + bad)
     if a.cmd == "count":
         cmd_count(rules, a.repo)
+    elif a.cmd == "agents":
+        cmd_agents(rules, a.repo)
     elif a.cmd == "patches":
         cmd_patches(rules, a.src, a.dst)
     elif a.cmd == "scan":

@@ -60,6 +60,11 @@
 # recreates it on the same branch or rewritten commit; 'rewrite-local'
 # updates them in place. Uncommitted changes in any worktree block 'reclone'
 # and 'rewrite-local' — stash them first (stashes are shared and carried over).
+# Agents' lines: with agent_lines=fix in the settings, 'rewrite' and
+# 'rewrite-local' also turn the co-author lines coding agents add by default
+# into the Assisted-by lines agent_trailers gives each agent, and drop their
+# session links and "Generated with" lines. A repo with an agent that
+# agent_trailers doesn't name is left alone and listed; 'scan' shows them all.
 #   6. verify ROOT...         (every machine)  check nothing old remains
 #   7. cleanup [-x] ROOT...   (every machine)  delete this host's wip/ branches
 #
@@ -118,9 +123,9 @@ if [[ -z $engine ]]; then             # the first place that has it
 fi
 engine=${engine:a}
 python=${GEM_PYTHON:-python3}
-typeset -a old_emails old_names extra_replacements repos reply m_notes
+typeset -a old_emails old_names extra_replacements agent_trailers repos reply m_notes
 typeset -A cmap attention   # attention: repo → why, for for_each's list
-new_email="" new_name="" replace_in_files=0 replace_in_paths=0 binary_mentions=stop
+new_email="" new_name="" replace_in_files=0 replace_in_paths=0 binary_mentions=stop agent_lines=keep
 rules="" m_total=0 m_detail=""
 
 tmp=""   # scratch folder for 'rewrite' dry runs
@@ -205,6 +210,7 @@ write_rules() {
     rule set replace_in_files $replace_in_files
     rule set replace_in_paths $replace_in_paths
     rule set binary_mentions $binary_mentions
+    rule set agent_lines $agent_lines
     rule set new_name "$new_name"
     rule set new_email "$new_email"
     for e in $old_emails; do rule email $e $new_email; done
@@ -217,6 +223,10 @@ write_rules() {
     for e in $extra_replacements; do
       [[ $e == ?*'==>'* ]] || die "extra_replacements: '$e' is not 'old text==>new text'"
       rule text ${e%%==>*} "${e#*==>}"
+    done
+    for e in $agent_trailers; do
+      [[ $e == ?*'==>'* ]] || die "agent_trailers: '$e' is not 'agent's name==><agent>:<model ID>' (or 'name==>' to drop it)"
+      rule agent ${e%%==>*} "${e#*==>}"
     done
   } >| $rules || die "could not write $rules"
 }
@@ -249,6 +259,17 @@ measure() {
   [[ $m_total == <-> ]] || die "could not search ${(D)1}"
 }
 notes() { local l; for l in $m_notes; do step "note: $l"; done }
+
+# unmapped_agents REPO : fail, listing them, if REPO has agents' lines that
+# agent_lines=fix can't map, before anything is rewritten
+unmapped_agents() {
+  local out l
+  out=$(run_engine agents $rules $1) || die "could not search ${(D)1}"
+  [[ -z $out ]] && return 0
+  err "agent_trailers in the settings doesn't map these agents' lines; add them, or 'name==>' to drop them:"
+  for l in ${(f)out}; do print -ru2 -- "    '${l#*$'\t'}' ×${l%%$'\t'*}"; done
+  return 1
+}
 
 # filter DIR [--force] : rewrite DIR's history by the rules
 filter() {
@@ -522,6 +543,18 @@ replace_in_paths=0
 #   keep    = leave those files as they are
 #   replace = change binary files anyway (keys and certificates still stop it)
 binary_mentions=stop
+
+# What to do with the lines coding agents add to commit messages by default,
+# such as 'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>':
+#   keep = leave them
+#   fix  = turn each into the Assisted-by line agent_trailers gives its name,
+#          and drop session links and "Generated with" lines. A repo with an
+#          agent agent_trailers doesn't name isn't rewritten; scan lists them.
+agent_lines=keep
+
+# With agent_lines=fix: 'name in the line==><agent>:<exact model ID>', such as
+# 'Claude Opus 5.5==>claude-code:claude-opus-5-5'. 'name==>' drops the line:
+agent_trailers=( )
 EOF
   info "Wrote $cfg — edit it, then check it with: $prog scan ROOT..."
 }
@@ -739,12 +772,13 @@ rewrite_one() {
     return 0
   fi
   step "found: $m_detail"
+  unmapped_agents $dir || { (( execute )) || rm -rf -- $dir; return 1 }
   filter $dir || { err "filter-repo failed"; return 1 }
   measure $dir; after=$m_total
   step "mentions: $before → $after"
   notes
   if (( after )); then
-    err "still there after the rewrite: $m_detail. Not pushing (see 'binary_mentions' in the settings$( (( execute )) && print -r -- "; inspect $dir"))"
+    err "still there after the rewrite: $m_detail. Not pushing (see 'binary_mentions' and 'agent_trailers' in the settings$( (( execute )) && print -r -- "; inspect $dir"))"
     return 1
   fi
   if (( ! execute )); then
@@ -1001,6 +1035,7 @@ rewrite_local_one() {
   skey=$(state_key $r)
   measure $r; before=$m_total
   if (( before == 0 )); then step "nothing old found — nothing to do"; return 0; fi
+  unmapped_agents $r || return 1
   dirty_trees $r
   if (( $#reply )); then
     for wt in $reply; do

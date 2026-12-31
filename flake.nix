@@ -69,6 +69,7 @@
             ''
               export HOME=$TMPDIR
               python3 $src/tests/test_manage.py
+              python3 $src/tests/test_gem_engine.py
               touch $out
             '';
       });

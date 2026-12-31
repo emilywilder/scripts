@@ -125,11 +125,12 @@ just test                            # this checkout (in the dev shell)
 SCRIPTS_BIN=~/.local/bin just test   # an installed copy
 just check                           # nix flake check: build the package, run the specs against it
 just test-manage                     # manage.py's own tests; also on Windows
+just test-engine                     # gem_engine.py's message rules, without git
 just test-pwsh                       # the PowerShell tools' tests; also on Windows
 ```
 
 The first three need Nix, so they run on Linux and macOS only. `just check`
-includes the `manage.py` tests, but not the PowerShell ones.
+includes the `manage.py` and `gem_engine.py` tests, but not the PowerShell ones.
 
 `just test-pwsh` needs PowerShell 7.4 and [Pester](https://pester.dev) 5 or
 newer. The tests use fake `scoop` and `podman` commands, so they run on any

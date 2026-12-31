@@ -29,6 +29,11 @@ uninstall *ARGS:
 test-manage *ARGS:
     {{python}} tests/test_manage.py {{ARGS}}
 
+# Run gem_engine.py's tests, e.g. `just test-engine -v`.
+[group("tests")]
+test-engine *ARGS:
+    {{python}} tests/test_gem_engine.py {{ARGS}}
+
 # Run the PowerShell tools' tests against this checkout, or $SCRIPTS_BIN.
 [group("tests")]
 test-pwsh:

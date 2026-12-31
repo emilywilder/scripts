@@ -1,7 +1,9 @@
 # shellcheck shell=sh
 
 Describe 'git-email-migrate'
-  ENGINE="$BIN/../lib/git-email-migrate/gem_engine.py"
+  # The engine beside the real script, as the script finds it. SCRIPTS_BIN can be
+  # a profile's bin/ whose tools are links into the Nix store, with no ../lib.
+  ENGINE="$(dirname "$(realpath "$BIN/git-email-migrate")")/../lib/git-email-migrate/gem_engine.py"
 
   setup() {
     make_temp
